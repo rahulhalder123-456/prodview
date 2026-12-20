@@ -324,7 +324,7 @@ pub fn generate(s: &Service) -> Result<String> {
                 None => "find target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.d' -exec cp {} /app \\; -quit".into(),
             };
             format!(
-                "FROM rust:{rust_tag} AS b\nRUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*\nWORKDIR /src\nCOPY . .\n{offline}RUN cargo build --release{build_flag} && {copy_bin}\nFROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*\nCOPY --from=b /app /app\n{}\n",
+                "FROM rust:{rust_tag} AS b\nRUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates curl && rm -rf /var/lib/apt/lists/*\nWORKDIR /src\nCOPY . .\n{offline}RUN cargo build --release{build_flag} && {copy_bin}\nFROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*\nCOPY --from=b /app /app\n{}\n",
                 shell(cmd("/app"))
             )
         }

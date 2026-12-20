@@ -748,6 +748,8 @@ async fn discover_api(
         "/api/openapi.json",
         "/api/v1/openapi.json",
         "/docs/openapi.json",
+        "/apidoc/openapi.json",
+        "/api-docs/openapi.json",
         "/api/swagger.json",
         "/swagger/v1/swagger.json",
     ] {

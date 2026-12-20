@@ -1543,6 +1543,7 @@ fn real_repo_bugs_cargo_bins_cgo_sqlite_spring_jdbc_and_scheme_prefixes() {
         rs_df.contains("cargo build --release --bin api-bin"),
         "{rs_df}"
     );
+    assert!(rs_df.contains("curl"), "{rs_df}");
 
     // 4. Spring Boot gets SPRING_DATASOURCE_URL wired to local DB port.
     let sb_dir = fixture(
