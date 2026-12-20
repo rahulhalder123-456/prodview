@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prodview</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --line: #2a2f3a; --text: #e6e8ec; --dim: #9aa3b2;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149; --info: #58a6ff; --plan: #6e7681; --emu: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Helvetica Neue", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .meta { color: var(--dim); }
+  header .phase { margin-left: auto; color: var(--dim); max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--plan); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; height: calc(100vh - 47px); }
+  #graphwrap { position: relative; overflow: auto; border-right: 1px solid var(--line); padding: 8px 8px 44px; }
+  svg { display: block; width: 100%; height: auto; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1.2; }
+  .frame.region { stroke-dasharray: 6 5; stroke: #3a4150; }
+  .frame.vpc { stroke: #4b6a9b; stroke-width: 1.6; }
+  .frame.az { stroke: #344055; stroke-dasharray: 3 4; fill: rgba(88,166,255,.025); }
+  .frame.cluster { stroke: #6e5b9e; stroke-dasharray: 5 4; }
+  .subnet { stroke-width: 1.2; }
+  .subnet.public { fill: rgba(63,185,80,.06); stroke: rgba(63,185,80,.35); }
+  .subnet.compute { fill: rgba(88,166,255,.06); stroke: rgba(88,166,255,.35); }
+  .subnet.storage { fill: rgba(210,153,34,.06); stroke: rgba(210,153,34,.35); }
+  .flabel { fill: var(--dim); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+  .flabel.vpc { fill: #8fb3e8; } .flabel.cluster { fill: #b09ce0; }
+  .sublabel { fill: var(--dim); font-size: 10px; }
+  .node rect { fill: var(--panel2); stroke: #39404d; stroke-width: 1.2; rx: 6; }
+  .node.app rect { stroke: #58a6ff; stroke-width: 1.6; }
+  .node text { fill: var(--text); font-size: 12px; }
+  .node .sub { fill: var(--dim); font-size: 10.5px; }
+  .node .kind { fill: var(--dim); font-size: 9.5px; letter-spacing: .06em; }
+  .node.sel rect { stroke: var(--info); stroke-width: 2.4; }
+  .node { cursor: pointer; }
+  .edge { fill: none; stroke: #3d4757; stroke-width: 1.4; }
+  .edge.traffic { stroke: #56709a; stroke-width: 1.6; }
+  .edge.uses { stroke-dasharray: 4 4; }
+  .edge.egress { stroke-dasharray: 2 5; stroke: #3a4150; }
+  .edge.repl { stroke-dasharray: 1 4; stroke: #6b5a2e; }
+  aside { display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
+  nav { display: flex; border-bottom: 1px solid var(--line); }
+  nav button { flex: 1; background: none; border: 0; color: var(--dim); padding: 10px 2px; font-size: 12px !important; cursor: pointer; font: inherit; border-bottom: 2px solid transparent; }
+  nav button.on { color: var(--text); border-bottom-color: var(--info); }
+  .tab { display: none; overflow: auto; padding: 12px 14px; flex: 1; min-height: 0; }
+  .tab.on { display: block; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 500; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .s2 { color: var(--ok); } .s3 { color: var(--info); } .s4 { color: var(--warn); } .s5 { color: var(--bad); }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .stat { flex: 1; min-width: 80px; }
+  .stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--dim); font-size: 11px; }
+  input, select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; }
+  button.act { background: var(--info); color: #071021; border: 0; border-radius: 6px; padding: 6px 12px; font-weight: 600; cursor: pointer; }
+  button.act.stop { background: var(--bad); color: #fff; }
+  pre { margin: 0; font: 11.5px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+  #logs pre { height: calc(100vh - 160px); overflow: auto; background: var(--bg); padding: 8px; border-radius: 6px; }
+  .muted { color: var(--dim); }
+  .legend { position: absolute; left: 14px; bottom: 10px; display: flex; gap: 12px; color: var(--dim); font-size: 11px; background: rgba(15,17,21,.85); padding: 6px 10px; border-radius: 6px; }
+  #detail { position: absolute; right: 12px; top: 12px; width: 320px; display: none; }
+  #detail pre { max-height: 260px; overflow: auto; }
+  .total { font-size: 24px; font-weight: 600; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0; }
+  .tile { background: var(--bg); border-radius: 6px; padding: 6px 8px; }
+  .tile b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; } .tile span { color: var(--dim); font-size: 11px; }
+  .q { font: 11px/1.4 ui-monospace, Consolas, monospace; color: var(--text); word-break: break-word; }
+  .drill { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .drill .d { color: var(--dim); font-size: 11.5px; }
+  button.ghost { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; }
+  button.ghost:hover { border-color: var(--warn); }
+  .find { border-left: 3px solid var(--line); padding: 8px 10px; margin-bottom: 8px; background: var(--panel2); border-radius: 0 6px 6px 0; }
+  .find.high { border-left-color: var(--bad); } .find.medium { border-left-color: var(--warn); } .find.low { border-left-color: var(--info); } .find.pass { border-left-color: var(--ok); opacity: .8; }
+  .find .t { font-weight: 600; } .find .fix { margin-top: 4px; } .find .fix::before { content: "Fix: "; color: var(--dim); }
+  .sev { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 4px; background: var(--bg); color: var(--dim); margin-right: 6px; }
+  .sev.high { color: var(--bad); } .sev.medium { color: var(--warn); } .sev.low { color: var(--info); } .sev.pass { color: var(--ok); }
+  .save { color: var(--ok); font-variant-numeric: tabular-nums; }
+  .bars .bar { display: grid; grid-template-columns: 72px 1fr 70px; align-items: center; gap: 8px; margin: 4px 0; }
+  .bars .fill { height: 10px; border-radius: 3px; background: #3d4757; } .bars .on .fill { background: var(--info); }
+  .bars .on { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">prodview</h1>
+  <span class="meta" id="meta"></span>
+  <span class="meta" id="isolation"></span>
+  <span class="meta" id="albinfo"></span>
+  <span class="phase" id="phase"></span>
+</header>
+<main>
+  <div id="graphwrap">
+    <svg id="graph" preserveAspectRatio="xMinYMin meet"></svg>
+    <div class="card" id="detail"></div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--ok)"></i>running / ready</span>
+      <span><i class="dot" style="background:var(--info)"></i>creating / starting</span>
+      <span><i class="dot" style="background:var(--emu)"></i>emulated only</span>
+      <span><i class="dot" style="background:var(--bad)"></i>failed / unhealthy</span>
+      <span><i class="dot" style="background:var(--plan)"></i>planned</span>
+    </div>
+  </div>
+  <aside>
+    <nav>
+      <button data-tab="traffic" class="on">Traffic</button>
+      <button data-tab="db">Database</button>
+      <button data-tab="chaos">Chaos</button>
+      <button data-tab="logs">Logs</button>
+      <button data-tab="review">Review</button>
+      <button data-tab="cost">Cost</button>
+      <button data-tab="resources">Resources</button>
+      <button data-tab="timeline">Timeline</button>
+    </nav>
+    <section class="tab on" id="traffic">
+      <div class="card">
+        <div class="row" style="justify-content:space-between"><b>Traffic simulator</b><span class="muted" id="lgstate">stopped</span></div>
+        <div class="row" style="margin-top:8px">
+          <select id="lgmode"><option value="scenarios">User journeys</option><option value="paths">Simple GETs</option></select>
+          <select id="shape" title="How traffic changes over time">
+            <option value="steady">Steady</option><option value="ramp">Ramp up</option><option value="blackfriday">Black Friday sale</option>
+            <option value="flash">Flash crowd (viral)</option><option value="wave">Daily wave</option>
+            <option value="herd">Thundering herd</option><option value="retrystorm">Retry storm</option></select>
+        </div>
+        <div class="row" style="margin-top:8px" id="scenrow">
+          <label>peak users <input id="users" type="number" min="1" max="500" value="20" style="width:64px"></label>
+          <label>cycle <input id="period" type="number" min="10" max="3600" value="120" style="width:60px">s</label>
+        </div>
+        <div id="scenpick" class="muted" style="margin-top:6px"></div>
+        <div class="row" style="margin-top:8px" id="pathrow">
+          <label>req/s <input id="rps" type="number" min="0.1" max="2000" step="0.5" value="5" style="width:70px"></label>
+          <input id="paths" placeholder="/health, /docs" style="flex:1">
+        </div>
+        <div class="row" style="margin-top:8px;justify-content:space-between"><span class="muted" id="shapeinfo"></span><button class="act" id="lgbtn">Start</button></div>
+      </div>
+      <div id="scenstats"></div>
+      <div id="svcstats"></div>
+      <table><thead><tr><th>time</th><th>req</th><th>service</th><th class="num">status</th><th class="num">ms</th></tr></thead><tbody id="reqs"></tbody></table>
+    </section>
+    <section class="tab" id="db"><p class="muted">Waiting for the first database sample…</p></section>
+    <section class="tab" id="chaos"></section>
+    <section class="tab" id="logs">
+      <div class="row" style="margin-bottom:8px"><select id="logsel"></select><label class="muted"><input type="checkbox" id="follow" checked> follow</label></div>
+      <pre id="logbox"></pre>
+    </section>
+    <section class="tab" id="review"></section>
+    <section class="tab" id="cost"></section>
+    <section class="tab" id="resources"></section>
+    <section class="tab" id="timeline"></section>
+  </aside>
+</main>
+<script>
+const S = { nodes: [], edges: [], logs: {}, stats: {}, requests: [], phases: [], cost: {}, loadgen: {}, project: {}, alb_port: 7780 };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const statusColor = (s) => ({ running: 'var(--ok)', ready: 'var(--ok)', built: 'var(--info)', creating: 'var(--info)', starting: 'var(--info)', building: 'var(--info)',
+  degraded: 'var(--warn)', unhealthy: 'var(--bad)', failed: 'var(--bad)', crashed: 'var(--bad)', 'emulated-only': 'var(--emu)' }[s] || 'var(--plan)');
+let selected = null, pos = {};
+
+// ---------- architecture diagram: Region > VPC > AZ lanes > subnets ----------
+// Placement mirrors a real deployment: replica r runs in AZ (r % 2), the NAT sits in
+// AZ a, databases and caches have their primary in AZ a and standby/replica in AZ b,
+// and regional services (S3, SQS, SNS, Secrets, ECR, Logs, IAM) live outside the VPC.
+const NODE_W = 196, NODE_H = 44, SUB_W = 236, PAD = 14;
+let boxes = {};   // id -> {x,y,w,h}  (drawn nodes, several per logical id for replicas)
+const byId = (id) => S.nodes.find(n => n.id === id);
+const region = () => (S.project.region || 'us-east-1');
+
+function plan() {
+  const svcs = S.nodes.filter(n => n.kind === 'service');
+  const data = S.nodes.filter(n => n.kind === 'rds' || n.kind === 'cache' || n.kind === 'mongo');
+  const regional = S.nodes.filter(n => ['bucket', 'queue', 'topic', 'secret', 'cron', 'ecr', 'logs', 'iam'].includes(n.kind));
+  const replicas = (n) => Math.max(1, +(n.detail?.replicas || 1));
+  // rows per AZ lane = max of services in that AZ, data stores, and 2 (ALB/NAT)
+  const rowsA = Math.max(2, svcs.length, data.length);
+  const rowsB = Math.max(1, svcs.filter(n => replicas(n) > 1).length, data.length);
+  const laneH = (rows) => 40 + rows * (NODE_H + 12) + 8;
+  const L = { x: 12, regionX: 178, top: 34 };
+  L.vpcX = L.regionX + 118; L.vpcY = L.top + 34;
+  L.subX = { public: L.vpcX + 40, compute: L.vpcX + 40 + SUB_W + 28, storage: L.vpcX + 40 + 2 * (SUB_W + 28) };
+  L.vpcW = 40 + 3 * SUB_W + 2 * 28 + 20;
+  L.laneA = { y: L.vpcY + 30, h: laneH(rowsA) };
+  L.laneB = { y: L.laneA.y + L.laneA.h + 16, h: laneH(rowsB) };
+  L.vpcH = L.laneB.y + L.laneB.h + 14 - L.vpcY;
+  L.regX = L.vpcX + L.vpcW + 30;
+  L.regionW = L.regX + NODE_W + 22 - L.regionX;
+  L.regionH = Math.max(L.vpcH + 52, 60 + regional.length * (NODE_H + 10) + 10);
+  L.W = L.regionX + L.regionW + 16;
+  L.H = L.top + L.regionH + 16;
+  return { svcs, data, regional, replicas, L };
+}
+
+function nodeSvg(key, n, x, y, opts = {}) {
+  const W = opts.w || NODE_W;
+  boxes[key] = { x, y, w: W, h: NODE_H, id: n.id };
+  const label = opts.label || n.label;
+  const sub = opts.sub ?? subtitle(n);
+  const kind = opts.kind || '';
+  return `<g class="node ${opts.app ? 'app' : ''} ${selected === n.id ? 'sel' : ''}" data-id="${esc(n.id)}" transform="translate(${x},${y})">
+    <title>${esc(n.label)} · ${esc(n.status)}${n.aws_id ? '\n' + esc(n.aws_id) : ''}</title>
+    <rect width="${W}" height="${NODE_H}"/>
+    <circle cx="13" cy="15" r="4.5" fill="${statusColor(n.status)}"/>
+    <text x="25" y="19">${esc(trunc(label, Math.floor((W - 30) / 7.2)))}</text>
+    ${kind ? `<text class="kind" x="${W - 8}" y="15" text-anchor="end">${esc(kind)}</text>` : ''}
+    <text class="sub" x="25" y="35">${esc(trunc(sub, Math.floor((W - 30) / 6.1)))}</text>
+  </g>`;
+}
+
+function draw() {
+  boxes = {};
+  const { svcs, data, regional, replicas, L } = plan();
+  const svg = $('graph');
+  svg.setAttribute('viewBox', `0 0 ${L.W} ${L.H}`);
+  let f = '', nodes = '', edges = '';
+  const sub = (tier, az) => byId(`subnet-${tier}-${az}`);
+  // frames
+  f += `<rect class="frame region" x="${L.regionX}" y="${L.top}" width="${L.regionW}" height="${L.regionH}" rx="10"/>
+        <text class="flabel" x="${L.regionX + 12}" y="${L.top + 18}">AWS Region · ${esc(region())}</text>`;
+  const vpc = byId('vpc');
+  f += `<rect class="frame vpc" x="${L.vpcX}" y="${L.vpcY}" width="${L.vpcW}" height="${L.vpcH}" rx="8"/>
+        <text class="flabel vpc" x="${L.vpcX + 12}" y="${L.vpcY + 18}">VPC ${esc(vpc?.detail?.cidr || '')}</text>
+        <circle cx="${L.vpcX + L.vpcW - 16}" cy="${L.vpcY + 14}" r="4" fill="${statusColor(vpc?.status)}"/>`;
+  const sgs = S.nodes.filter(n => n.kind === 'sg');
+  const ep = byId('s3-endpoint');
+  const hdr = [sgs.length ? 'security groups: ' + sgs.map(g => esc(g.label.replace(/^SG: /, '')) + ' ' + (g.status === 'ready' ? '✓' : esc(g.status))).join(' · ') : '', ep ? 'S3 gateway endpoint ' + (ep.status === 'ready' ? '✓' : esc(ep.status)) : ''].filter(Boolean).join('   ·   ');
+  if (hdr) f += `<text class="sublabel" x="${L.vpcX + L.vpcW - 28}" y="${L.vpcY + 18}" text-anchor="end">${hdr}</text>`;
+  ['a', 'b'].forEach(az => {
+    const lane = az === 'a' ? L.laneA : L.laneB;
+    f += `<rect class="frame az" x="${L.vpcX + 30}" y="${lane.y}" width="${L.vpcW - 44}" height="${lane.h}" rx="6"/>
+          <text class="flabel" x="${L.vpcX + 22}" y="${lane.y + lane.h / 2}" transform="rotate(-90 ${L.vpcX + 22} ${lane.y + lane.h / 2})" text-anchor="middle">AZ ${esc(region())}${az}</text>`;
+    for (const tier of ['public', 'compute', 'storage']) {
+      const n = sub(tier, az);
+      f += `<rect class="subnet ${tier}" x="${L.subX[tier]}" y="${lane.y + 8}" width="${SUB_W}" height="${lane.h - 16}" rx="5"/>
+            <text class="sublabel" x="${L.subX[tier] + 8}" y="${lane.y + 22}">${tier} subnet · ${esc(n?.detail?.cidr || '')}</text>
+            <circle cx="${L.subX[tier] + SUB_W - 12}" cy="${lane.y + 18}" r="3.5" fill="${statusColor(n?.status)}"/>`;
+    }
+  });
+  // ECS cluster frame spanning both compute subnets
+  const cl = byId('cluster');
+  if (cl) f += `<rect class="frame cluster" x="${L.subX.compute - 6}" y="${L.laneA.y + 28}" width="${SUB_W + 12}" height="${L.laneB.y + L.laneB.h - L.laneA.y - 30}" rx="6"/>
+        <text class="flabel cluster" x="${L.subX.compute + SUB_W + 2}" y="${L.laneB.y + L.laneB.h + 10}" text-anchor="end">${esc(cl.label)}</text>`;
+
+  const rowY = (lane, i) => lane.y + 32 + i * (NODE_H + 12);
+  const nx = (tier) => L.subX[tier] + (SUB_W - NODE_W) / 2;
+  // internet + edge network
+  const inet = byId('internet'), igw = byId('igw'), alb = byId('alb'), nat = byId('nat');
+  const gapY = L.laneB.y - 8 - NODE_H / 2;
+  if (inet) nodes += nodeSvg('internet', inet, L.x, gapY, { w: 140, label: 'Internet', sub: 'clients' });
+  if (igw) nodes += nodeSvg('igw', igw, L.regionX + 12, gapY, { w: 128, label: 'Internet GW', kind: 'IGW', sub: igw.status });
+  if (alb) nodes += nodeSvg('alb', alb, nx('public'), gapY, { label: 'Load balancer', kind: 'ALB', sub: alb.status + ' · spans both AZs' });
+  if (nat) nodes += nodeSvg('nat', nat, nx('public'), rowY(L.laneA, 0), { kind: 'NAT', label: nat.label.replace(' (t4g.nano)', '') + (nat.detail?.type === 'instance' ? ' · t4g.nano' : '') });
+  const natb = byId('nat-b');
+  if (natb) nodes += nodeSvg('nat-b', natb, nx('public'), L.laneB.y + L.laneB.h - NODE_H - 10, { kind: 'NAT' });
+  // services: replica r in AZ r%2
+  let rowA = 0, rowB = 0;
+  svcs.forEach(n => {
+    const reps = replicas(n);
+    for (let r = 0; r < reps; r++) {
+      const az = r % 2 === 0 ? 'a' : 'b';
+      const lane = az === 'a' ? L.laneA : L.laneB;
+      const idx = az === 'a' ? rowA : rowB;
+      const st = (S.rstats || {})[`${n.label}#${r}`];
+      const label = reps > 1 ? `${n.label} #${r}` : n.label;
+      const subtxt = st && st.rps > 0 ? `${n.status === 'running' ? '' : n.status + ' · '}${st.rps.toFixed(1)} r/s · p95 ${st.p95.toFixed(0)} ms` : `${n.status}${n.detail?.healthy ? ' · ' + n.detail.healthy + ' healthy' : ''}`;
+      nodes += nodeSvg(`svc:${n.label}#${r}`, n, nx('compute'), rowY(lane, idx) + 8, { label, sub: subtxt, kind: 'TASK', app: true });
+      // further replicas beyond 2 stack in their AZ
+      if (az === 'a') rowA++; else rowB++;
+    }
+  });
+  // data stores: primary in AZ a, standby/replica in AZ b
+  data.forEach((n, i) => {
+    const kind = n.kind === 'mongo' ? 'MONGO' : n.kind === 'rds' ? 'RDS' : 'REDIS';
+    const cls = n.detail?.class || '';
+    const redundant = n.kind === 'rds' ? !!n.detail?.multi_az : n.kind === 'cache' ? (+n.detail?.nodes || 1) > 1 : false;
+    nodes += nodeSvg(`${n.id}#a`, n, nx('storage'), rowY(L.laneA, i), { kind, label: n.label.replace(/^(RDS|ElastiCache|MongoDB) /, ''), sub: (n.kind === 'rds' || n.kind === 'mongo') && n.detail?.qps !== undefined ? `${(+n.detail.qps).toFixed(1)} q/s · ${n.detail.connections ?? 0} conns · ${redundant ? 'primary' : 'single-AZ'}`
+      : n.kind === 'cache' && n.detail?.ops !== undefined ? `${n.detail.ops} ops/s · ${n.detail.keys ?? 0} keys · ${redundant ? 'primary' : 'single-AZ'}`
+      : (redundant ? 'primary' : 'single-AZ') + ' · ' + cls });
+    if (redundant) nodes += nodeSvg(`${n.id}#b`, n, nx('storage'), rowY(L.laneB, i), { kind, label: n.label.replace(/^(RDS|ElastiCache|MongoDB) /, ''), sub: (n.kind === 'rds' ? 'standby' : 'replica') + ' · ' + cls });
+  });
+  // regional services column
+  f += `<text class="flabel" x="${L.regX}" y="${L.vpcY + 18}">Regional services</text>`;
+  const kindTag = { bucket: 'S3', queue: 'SQS', topic: 'SNS', secret: 'SECRET', cron: 'CRON', ecr: 'ECR', logs: 'LOGS', iam: 'IAM' };
+  regional.forEach((n, i) => { nodes += nodeSvg(n.id, n, L.regX, L.vpcY + 30 + i * (NODE_H + 10), { kind: kindTag[n.kind], label: n.label.replace(/^(S3|SQS|SNS|Secret|Cron|ECR|Logs) /, '') }); });
+
+  // edges
+  const c = (k, side) => { const b = boxes[k]; if (!b) return null; return side === 'l' ? [b.x, b.y + b.h / 2] : side === 'r' ? [b.x + b.w, b.y + b.h / 2] : side === 't' ? [b.x + b.w / 2, b.y] : [b.x + b.w / 2, b.y + b.h]; };
+  const curve = (id, a, b, cls) => { if (!a || !b) return; const mx = (a[0] + b[0]) / 2; edges += `<path class="edge ${cls}" id="${id}" d="M${a[0]},${a[1]} C${mx},${a[1]} ${mx},${b[1]} ${b[0]},${b[1]}"/>`; };
+  curve('e-internet-igw', c('internet', 'r'), c('igw', 'l'), 'traffic');
+  curve('e-igw-alb', c('igw', 'r'), c('alb', 'l'), 'traffic');
+  curve('e-nat-igw', c('nat', 'l'), c('igw', 't'), 'egress');
+  curve('e-natb-igw', c('nat-b', 'l'), c('igw', 'b'), 'egress');
+  svcs.forEach(n => {
+    for (let r = 0; r < replicas(n); r++) {
+      const k = `svc:${n.label}#${r}`;
+      curve(`e-alb-${cssid(k)}`, c('alb', 'r'), c(k, 'l'), 'traffic');
+      data.forEach(d => { if (S.edges.some(e => e.from === n.id && e.to === d.id)) curve(`e-${cssid(k)}-${cssid(d.id)}`, c(k, 'r'), c(`${d.id}#a`, 'l'), 'uses'); });
+    }
+    const k0 = `svc:${n.label}#0`;
+    regional.forEach(rn => { if (S.edges.some(e => (e.from === n.id && e.to === rn.id) || (e.from === rn.id && e.to === n.id))) curve(`e-${cssid(k0)}-${cssid(rn.id)}`, c(k0, 'r'), c(rn.id, 'l'), 'uses'); });
+  });
+  data.forEach(d => { const a = c(`${d.id}#a`, 'b'), b = c(`${d.id}#b`, 't'); if (a && b) edges += `<path class="edge repl" d="M${a[0] + 60},${a[1]} L${b[0] + 60},${b[1]}"/>`; });
+
+  svg.innerHTML = f + edges + nodes + '<g id="pulses"></g>';
+  svg.querySelectorAll('.node').forEach(g => g.onclick = () => { selected = g.dataset.id; draw(); showDetail(); });
+}
+const cssid = s => s.replace(/[^a-zA-Z0-9]/g, '_');
+const trunc = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+function subtitle(n) {
+  const id = n.aws_id ? n.aws_id.split(/[/:]/).pop() : '';
+  return n.status + (id ? ' · ' + id : '');
+}
+function showDetail() {
+  const n = S.nodes.find(x => x.id === selected); const d = $('detail');
+  if (!n) { d.style.display = 'none'; return; }
+  d.style.display = 'block';
+  d.innerHTML = `<div class="row" style="justify-content:space-between"><b>${esc(n.label)}</b><a href="#" id="dclose" class="muted">close</a></div>
+    <div class="muted">${esc(n.kind)} · <span style="color:${statusColor(n.status)}">${esc(n.status)}</span></div>
+    ${n.aws_id ? `<div style="margin:6px 0"><span class="muted">AWS id</span><pre>${esc(n.aws_id)}</pre></div>` : ''}
+    <pre>${esc(JSON.stringify(n.detail, null, 2))}</pre>`;
+  $('dclose').onclick = (e) => { e.preventDefault(); selected = null; draw(); showDetail(); };
+}
+
+// request pulses: internet → IGW → ALB → the replica that served it
+function pulse(r) {
+  const g = document.getElementById('pulses'); if (!g) return;
+  const color = r.status >= 500 || r.status === 0 ? 'var(--bad)' : r.status >= 400 ? 'var(--warn)' : 'var(--ok)';
+  const legs = ['e-internet-igw', 'e-igw-alb', `e-alb-${cssid(`svc:${r.service}#${r.replica}`)}`];
+  legs.forEach((id, i) => {
+    const path = document.getElementById(id); if (!path) return;
+    const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    c.setAttribute('r', 4); c.setAttribute('fill', color); c.setAttribute('opacity', 0);
+    g.appendChild(c);
+    const len = path.getTotalLength(), dur = 380, start = performance.now() + i * dur;
+    const step = (t) => {
+      const k = (t - start) / dur;
+      if (k < 0) return requestAnimationFrame(step);
+      if (k > 1) return c.remove();
+      const p = path.getPointAtLength(len * k);
+      c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); c.setAttribute('opacity', 1);
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+// ---------- side panels ----------
+function renderStats() {
+  const rows = Object.entries(S.stats).map(([name, s]) => `<div class="card"><b>${esc(name)}</b><div class="row" style="margin-top:6px">
+    <div class="stat"><b>${s.rps.toFixed(1)}</b><span>req/s</span></div><div class="stat"><b>${s.p50.toFixed(0)}</b><span>p50 ms</span></div>
+    <div class="stat"><b>${s.p95.toFixed(0)}</b><span>p95 ms</span></div><div class="stat"><b class="${s.errors ? 's5' : ''}">${s.errors}</b><span>5xx / ${s.total}</span></div></div></div>`);
+  $('svcstats').innerHTML = rows.join('') || `<p class="muted">No requests yet. Send traffic to <b>http://127.0.0.1:${S.alb_port}</b> or start the simulator.</p>`;
+}
+function reqRow(r) {
+  const t = new Date(r.ts).toLocaleTimeString([], { hour12: false });
+  return `<tr><td class="muted nowrap">${t}</td><td>${esc(r.method)} ${esc(trunc(r.path, 30))}${r.scenario ? `<div class="muted q">${esc(trunc(r.scenario, 44))}</div>` : r.simulated ? ' <span class="muted">sim</span>' : ''}</td><td>${esc(r.service)}#${r.replica}</td><td class="num s${String(r.status)[0]}">${r.status}</td><td class="num">${r.ms.toFixed(0)}</td></tr>`;
+}
+function renderReqs() { $('reqs').innerHTML = S.requests.slice(0, 150).map(reqRow).join(''); }
+function renderLogSel() {
+  const sel = $('logsel'), cur = sel.value;
+  const names = Object.keys(S.logs);
+  sel.innerHTML = names.map(n => `<option ${n === cur ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  renderLogs();
+}
+function renderLogs() {
+  const n = $('logsel').value; const box = $('logbox');
+  box.textContent = (S.logs[n] || []).join('\n');
+  if ($('follow').checked) box.scrollTop = box.scrollHeight;
+}
+function renderCost() {
+  const c = S.cost; if (!c || !c.lines) return;
+  const max = Math.max(...(c.profiles || []).map(p => p.total), 1);
+  const bars = (c.profiles || []).map(p => `<div class="bar ${p.active ? 'on' : ''}"><span>${esc(p.profile)}</span><span class="fill" style="width:${(100 * p.total / max).toFixed(0)}%"></span><span class="num">$${p.total.toFixed(0)}</span></div>`).join('');
+  const range = c.range_usd ? `range $${c.range_usd.low.toFixed(0)}–$${c.range_usd.high.toFixed(0)}/mo · ` : '';
+  $('cost').innerHTML = `<div class="card"><div class="muted">Laptop estimate · monthly AWS bill · ${esc(c.profile)} profile</div><div class="total">$${c.total.toFixed(2)}</div>
+    <div class="muted">${esc(range)}${esc(c.bytes_source || '')} · ${esc(c.region)} · priced at ${(+c.rps).toFixed(1)} req/s sustained</div>
+    ${c.as_of ? `<div class="muted">${esc(c.as_of)}</div>` : ''}</div>
+    <div class="card bars"><div class="muted" style="margin-bottom:4px">Same app under each profile</div>${bars}
+    <div class="muted" style="margin-top:6px">Set <code>profile</code> in prodview.toml to switch.</div></div>
+    <table><tbody>${c.lines.map(l => `<tr><td>${esc(l.item)}<div class="muted">${esc(l.detail)}</div></td><td class="num">$${l.monthly.toFixed(2)}</td></tr>`).join('')}</tbody></table>
+    <p class="muted">${esc(c.note)}</p>`;
+}
+function rcaCard() {
+  const list = S.rca || []; if (!list.length) return '';
+  return `<div class="card"><b>Incidents · root cause</b>${list.slice(0, 6).map(i => `<div class="find ${i.kind === 'errors' ? 'high' : 'medium'}" style="margin-top:8px">
+    <div><span class="muted">${new Date(i.ts).toLocaleTimeString([], { hour12: false })}</span> <b>${esc(i.headline)}</b></div>
+    ${i.evidence.map(e => `<div class="q">• ${esc(e)}</div>`).join('')}</div>`).join('')}</div>`;
+}
+function apiCard() {
+  const a = S.api; if (!a || a.found === undefined) return '';
+  if (!a.found) return `<div class="find info"><div class="t">API</div><div class="muted">${esc(a.note)}</div></div>`;
+  return `<div class="card"><b>API discovered</b> <span class="muted">${esc(a.at)}</span>
+    <div class="tiles"><div class="tile"><b>${a.operations}</b><span>operations</span></div><div class="tile"><b>${a.public_get}</b><span>public reads</span></div>
+    <div class="tile"><b>${a.auth_get}</b><span>reads needing login</span></div></div>
+    ${a.login ? `<div class="${a.login.inferred ? 's2' : 'muted'}">${a.login.inferred ? 'Login inferred: ' : 'Login: '}${esc(a.login.how)}</div>` : (a.note ? `<div class="muted">${esc(a.note)}</div>` : '')}</div>`;
+}
+function fakeCard() {
+  const db = S.nodes.find(n => n.kind === 'rds' && n.detail?.fakedata); if (!db) return '';
+  const f = db.detail.fakedata, rows = f.filled.reduce((a, x) => a + x.rows, 0);
+  return `<div class="card"><b>Fake data</b> <span class="muted">${f.filled.length} table(s) filled, ${rows} rows</span>
+    ${f.skipped.length ? `<table><tbody>${f.skipped.map(x => `<tr><td>${esc(x.table)}</td><td class="muted">${esc(x.why)}</td></tr>`).join('')}</tbody></table>` : ''}</div>`;
+}
+function renderReview() {
+  const r = S.review; if (!r || !r.findings) return;
+  const saving = r.findings.reduce((a, x) => a + (x.monthly_saving || 0), 0);
+  const items = r.findings.map(x => `<div class="find ${esc(x.severity)}"><div><span class="sev ${esc(x.severity)}">${esc(x.severity)}</span><span class="muted">${esc(x.area)}</span>
+      ${x.monthly_saving > 0.5 ? `<span class="save" style="float:right">save ~$${x.monthly_saving.toFixed(0)}/mo</span>` : ''}</div>
+      <div class="t">${esc(x.title)}</div>${x.detail ? `<div class="muted">${esc(x.detail)}</div>` : ''}${x.fix ? `<div class="fix">${esc(x.fix)}</div>` : ''}</div>`).join('');
+  const trig = (r.triggers || []).map(t => `<tr><td class="muted">${esc(t.when)}</td><td>${esc(t.then)}</td></tr>`).join('');
+  $('review').innerHTML = `<div class="card"><div class="row" style="justify-content:space-between"><div><div class="muted">Architecture score · ${esc(r.profile)} · ${esc(r.region)}</div>
+      <div class="total">${r.score}/100</div></div><div class="muted" style="text-align:right">${r.counts.high} high · ${r.counts.medium} medium · ${r.counts.low} low<br>${r.counts.pass} passing${saving > 0.5 ? `<br><span class="save">~$${saving.toFixed(0)}/mo to save</span>` : ''}</div></div></div>
+    ${rcaCard()}${apiCard()}${fakeCard()}${items}<div class="card"><b>Scale up when…</b><table><tbody>${trig}</tbody></table></div>`;
+}
+const fmtB = (b) => b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : b > 1e6 ? (b / 1e6).toFixed(1) + ' MB' : (b / 1e3).toFixed(0) + ' kB';
+function renderDb() {
+  const d = S.db; if (!d || (!d.postgres && !d.mysql && !d.mongodb && !d.redis)) return;
+  let h = '';
+  for (const [name, x] of Object.entries(d.postgres || {})) {
+    const c = x.connections || {};
+    h += `<div class="card"><div class="row" style="justify-content:space-between"><b>Postgres · ${esc(name)}</b><span class="muted">${fmtB(+x.size_bytes || 0)}</span></div>
+      <div class="tiles">
+        <div class="tile"><b>${x.rates.qps.toFixed(1)}</b><span>queries/s</span></div>
+        <div class="tile"><b>${x.rates.tps.toFixed(1)}</b><span>transactions/s</span></div>
+        <div class="tile"><b>${x.cache_hit.toFixed(1)}%</b><span>buffer cache hit</span></div>
+        <div class="tile"><b>${x.rates.rows_read_s.toFixed(0)}</b><span>rows read/s</span></div>
+        <div class="tile"><b>${x.rates.rows_written_s.toFixed(1)}</b><span>rows written/s</span></div>
+        <div class="tile"><b>${(c.active || 0)}/${x.total_connections}</b><span>active/open conns (max ${x.max_connections})</span></div>
+      </div>
+      <div class="muted" style="margin:6px 0 2px">Top queries by total time</div>
+      <table><thead><tr><th>query</th><th class="num">calls</th><th class="num">avg ms</th></tr></thead><tbody>${
+        (x.top || []).map(q => `<tr><td class="q">${esc(q.query)}</td><td class="num">${q.calls}</td><td class="num ${q.mean_ms > 100 ? 's5' : ''}">${(+q.mean_ms).toFixed(2)}</td></tr>`).join('') || '<tr><td class="muted" colspan="3">no queries yet</td></tr>'}</tbody></table>
+      <div class="muted" style="margin:8px 0 2px">Tables</div>
+      <table><thead><tr><th>table</th><th class="num">rows</th><th class="num">full scans</th><th class="num">index scans</th><th class="num">size</th></tr></thead><tbody>${
+        (x.tables || []).map(t => `<tr><td>${esc(t.name)}</td><td class="num">${t.rows}</td><td class="num ${t.rows >= 1000 && t.seq_scan > 50 && t.seq_scan > 5 * t.idx_scan ? 's4' : ''}">${t.seq_scan}</td><td class="num">${t.idx_scan}</td><td class="num">${fmtB(+t.bytes)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  for (const [name, x] of Object.entries(d.mysql || {})) {
+    const c = x.connections || {};
+    h += `<div class="card"><b>MySQL · ${esc(name)}</b>
+      <div class="tiles">
+        <div class="tile"><b>${x.rates.qps.toFixed(1)}</b><span>queries/s</span></div>
+        <div class="tile"><b>${x.rates.tps.toFixed(1)}</b><span>transactions/s</span></div>
+        <div class="tile"><b>${x.cache_hit.toFixed(1)}%</b><span>buffer pool hit</span></div>
+        <div class="tile"><b>${c.active || 0}/${x.total_connections}</b><span>running/open conns</span></div>
+      </div>
+      <table><thead><tr><th>table</th><th class="num">rows</th><th class="num">size</th></tr></thead><tbody>${
+        (x.tables || []).map(t => `<tr><td>${esc(t.name)}</td><td class="num">${t.rows}</td><td class="num">${fmtB(+t.bytes)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  for (const [name, m] of Object.entries(d.mongodb || {})) {
+    h += `<div class="card"><b>MongoDB · ${esc(name)}</b>
+      <div class="tiles">
+        <div class="tile"><b>${(+m.qps || 0).toFixed(1)}</b><span>ops/s</span></div>
+        <div class="tile"><b>${m.connections || 0}</b><span>connections</span></div>
+        <div class="tile"><b>${m.collections || 0}</b><span>collections</span></div>
+        <div class="tile"><b>${m.objects || 0}</b><span>documents</span></div>
+        <div class="tile"><b>${fmtB(+m.size_bytes || 0)}</b><span>storage</span></div>
+      </div></div>`;
+  }
+  for (const [name, r] of Object.entries(d.redis || {})) {
+    h += `<div class="card"><b>Redis · ${esc(name)}</b><div class="tiles">
+      <div class="tile"><b>${r.ops_per_sec}</b><span>ops/s</span></div><div class="tile"><b>${r.hit_rate.toFixed(1)}%</b><span>hit rate</span></div>
+      <div class="tile"><b>${r.keys}</b><span>keys</span></div><div class="tile"><b>${esc(r.memory)}</b><span>memory</span></div>
+      <div class="tile"><b>${r.clients}</b><span>clients</span></div><div class="tile"><b>${r.commands}</b><span>commands total</span></div></div></div>`;
+  }
+  $('db').innerHTML = h;
+}
+const DRILLS = [
+  ['kill_replica', 'Kill a task', 'One container dies; ECS replaces it after the delay. Does the other zone absorb the traffic?', true],
+  ['az_outage', 'Zone outage', 'Every task in zone b freezes. Real AWS zones do fail.', false],
+  ['db_down', 'Database down', 'Postgres stops answering. What do users see, and does the app recover by itself?', false],
+  ['db_slow', 'Database slow', 'Postgres stalls in bursts, like a noisy neighbour or a lock pile-up.', false],
+  ['cache_flush', 'Flush cache', 'Every cached key is gone: the database takes the full load until it warms up.', false],
+  ['cache_down', 'Cache down', 'Redis stops answering.', false],
+  ['latency', 'Slow responses', 'The load balancer adds 800 ms to every request of the service.', true],
+  ['errors', 'Error burst', 'The load balancer fails 20% of the service\'s requests (bad deploy, dependency outage).', true],
+  ['deploy', 'Rolling deploy', 'Restart every task one at a time, while traffic keeps flowing.', true],
+];
+function renderChaos() {
+  const svcs = S.nodes.filter(n => n.kind === 'service').map(n => n.label);
+  const opts = svcs.map(n => `<option>${esc(n)}</option>`).join('');
+  const log = (S.chaos || []).slice().reverse().slice(0, 30).map(e => `<div><span class="muted">${new Date(e.ts).toLocaleTimeString([], { hour12: false })}</span> ${esc(e.msg)}</div>`).join('');
+  $('chaos').innerHTML = `<div class="card"><div class="row"><label>service <select id="csvc">${opts}</select></label><label>duration <input id="csec" type="number" min="1" max="900" value="30" style="width:60px">s</label></div>
+    <div class="muted" style="margin-top:6px">Run a traffic shape first, then break something and watch Traffic, Database and Review.</div></div>
+    <div class="card">${DRILLS.map(([a, t, d]) => `<div class="drill"><div><b>${t}</b><div class="d">${d}</div></div><button class="ghost" data-drill="${a}">Run</button></div>`).join('')}</div>
+    <div class="card"><b>What happened</b><div style="margin-top:6px">${log || '<span class="muted">no drills yet</span>'}</div></div>`;
+  $('chaos').querySelectorAll('[data-drill]').forEach(b => b.onclick = async () => {
+    const body = { action: b.dataset.drill, service: $('csvc').value, seconds: +$('csec').value };
+    const r = await (await fetch('/api/chaos', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+    if (!r.ok) alert(r.error);
+  });
+}
+// {{conv}} / {{id:patients:200}} / {{rand:1:40}} → {id}, as a reader expects
+const prettyRoute = (r) => String(r || '').replace(/\{\{\s*(?:id:[^}]+|rand:[^}]+|[A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, '{id}');
+function renderScen() {
+  const sc = S.scenarios || {}; const list = sc.list || [];
+  $('scenstats').innerHTML = list.map(x => {
+    const rate = x.iterations ? (100 * x.ok / x.iterations).toFixed(1) : '0';
+    return `<div class="card"><div class="row" style="justify-content:space-between"><b>${esc(x.name)}</b><span class="${x.failed ? 's4' : 's2'}">${rate}% complete · ${x.iterations} runs</span></div>
+      <table><tbody>${x.steps.map(st => `<tr><td>${esc(st.name)}<div class="muted q">${esc(prettyRoute(st.route))}</div>${!st.last_error ? '' : st.error_age_s >= 0 && st.error_age_s < 60
+          ? `<div class="s5 q" title="${esc(st.last_error)}">${esc(trunc(st.last_error, 70))}</div>`
+          : `<div class="muted q" title="${esc(st.last_error)}">recovered · last error ${Math.round(st.error_age_s / 60)} min ago</div>`}</td>
+        <td class="num">${st.count}</td><td class="num ${st.failed ? 's5' : ''}">${st.failed}${st.forbidden ? `<div class="muted" title="403: not for this user's role">${st.forbidden} role</div>` : ''}</td><td class="num">${st.p50.toFixed(0)}/${st.p95.toFixed(0)} ms</td></tr>`).join('')}</tbody></table></div>`;
+  }).join('');
+}
+function renderResources() {
+  $('resources').innerHTML = `<table><thead><tr><th>resource</th><th>status</th><th>AWS id</th></tr></thead><tbody>${
+    S.nodes.filter(n => n.kind !== 'internet').map(n => `<tr><td>${esc(n.label)}<div class="muted">${esc(n.kind)}</div></td>
+      <td style="color:${statusColor(n.status)}">${esc(n.status)}</td><td><pre>${esc(n.aws_id || '')}</pre></td></tr>`).join('')}</tbody></table>`;
+}
+function renderTimeline() {
+  $('timeline').innerHTML = S.phases.slice().reverse().map(p => `<div><span class="muted">${new Date(p.ts).toLocaleTimeString()}</span> ${esc(p.msg)}</div>`).join('');
+  const last = S.phases[S.phases.length - 1]; $('phase').textContent = last ? last.msg : '';
+}
+function renderHeader() {
+  $('title').textContent = 'prodview · ' + (S.project.name || '');
+  $('meta').textContent = [S.project.source, S.project.region, S.project.compute, S.project.profile && S.project.profile + ' profile', 'laptop simulation'].filter(Boolean).join(' · ');
+  $('isolation').innerHTML = S.project.egress_isolated === false
+    ? `<span class="s4">egress open</span>`
+    : `<span class="s2">egress isolated</span>`;
+  $('albinfo').innerHTML = `load balancer <b>http://127.0.0.1:${S.alb_port}</b>`;
+}
+const SHAPES = { steady: 'constant load', ramp: 'grows to peak over one cycle', blackfriday: 'quiet → doors open → peak → long tail',
+  flash: 'near zero, then everyone at once', wave: 'night trough, two daytime peaks', herd: 'all users fire on the same second',
+  retrystorm: 'failed requests are retried at once, 3×' };
+function renderLoadgen() {
+  const lg = S.loadgen || {}; const sc = S.scenarios || {};
+  const hasScen = (S.scenario_names || []).length > 0;
+  if (!hasScen) $('lgmode').value = 'paths';
+  if (lg.running) {
+    if (lg.mode) $('lgmode').value = lg.mode === 'scenarios' ? 'scenarios' : 'paths';
+    if (lg.shape) $('shape').value = lg.shape;
+    if (lg.users) $('users').value = lg.users;
+    if (lg.period) $('period').value = lg.period;
+    if (lg.rps && lg.mode !== 'scenarios') $('rps').value = lg.rps;
+  }
+  ['lgmode', 'shape', 'users', 'period', 'rps', 'paths'].forEach(id => $(id).disabled = !!lg.running);
+  document.querySelectorAll('.scen').forEach(x => x.disabled = !!lg.running);
+  const mode = $('lgmode').value;
+  $('scenrow').style.display = mode === 'scenarios' ? '' : 'none';
+  $('shape').style.display = mode === 'scenarios' ? '' : 'none';
+  $('scenpick').style.display = mode === 'scenarios' ? '' : 'none';
+  $('pathrow').style.display = mode === 'paths' ? '' : 'none';
+  $('shapeinfo').textContent = mode === 'scenarios' ? SHAPES[$('shape').value] : '';
+  if (!$('scenpick').dataset.built && hasScen) {
+    $('scenpick').innerHTML = 'journeys: ' + S.scenario_names.map(n => `<label style="margin-right:8px"><input type="checkbox" class="scen" value="${esc(n)}" checked> ${esc(n)}</label>`).join('');
+    $('scenpick').dataset.built = 1;
+  }
+  $('lgstate').textContent = lg.running ? (lg.mode === 'scenarios' ? `${sc.active_users ?? '…'}/${lg.users} users · ${lg.shape}` : `${lg.rps} req/s`) : 'stopped';
+  $('lgbtn').textContent = lg.running ? 'Stop' : 'Start';
+  $('lgbtn').classList.toggle('stop', !!lg.running);
+  if (lg.paths && !$('paths').value) $('paths').value = lg.paths.join(', ');
+}
+// query dots: app → database, as many as the live query rate (capped)
+function dbPulses() {
+  const g = document.getElementById('pulses'); if (!g) return;
+  for (const [name, x] of Object.entries((S.db || {}).postgres || {})) {
+    const n = Math.min(12, Math.round(x.rates.qps / 3));
+    const paths = [...document.querySelectorAll(`path[id$="-rds_${cssid(name)}"]`)];
+    for (let i = 0; i < n && paths.length; i++) {
+      const path = paths[i % paths.length], len = path.getTotalLength(), start = performance.now() + i * (3000 / Math.max(n, 1));
+      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('r', 2.6); c.setAttribute('fill', 'var(--warn)'); c.setAttribute('opacity', 0); g.appendChild(c);
+      const step = (t) => { const k = (t - start) / 500; if (k < 0) return requestAnimationFrame(step); if (k > 1) return c.remove();
+        const p = path.getPointAtLength(len * k); c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); c.setAttribute('opacity', 0.9); requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    }
+  }
+}
+function renderAll() { renderHeader(); draw(); showDetail(); renderStats(); renderReqs(); renderLogSel(); renderCost(); renderReview(); renderResources(); renderTimeline(); renderLoadgen(); renderDb(); renderChaos(); renderScen(); }
+
+// ---------- events ----------
+let redraw = false, reqDirty = false;
+function apply(m) {
+  switch (m.type) {
+    case 'snapshot': Object.assign(S, m.state); renderAll(); break;
+    case 'project': S.project = m.project; renderHeader(); break;
+    case 'graph': S.nodes = m.nodes; S.edges = m.edges; redraw = true; break;
+    case 'node': { const i = S.nodes.findIndex(n => n.id === m.node.id); if (i >= 0) S.nodes[i] = m.node; redraw = true; break; }
+    case 'phase': S.phases.push(m.phase); renderTimeline(); break;
+    case 'log': { (S.logs[m.service] ||= []).push(m.line); if (S.logs[m.service].length > 300) S.logs[m.service].shift();
+      if (!$('logsel').querySelector(`option[value="${CSS.escape(m.service)}"]`) && ![...$('logsel').options].some(o => o.text === m.service)) renderLogSel();
+      else if ($('logsel').value === m.service) renderLogs(); break; }
+    case 'request': (S.rstats ||= {})[m.rkey] = m.rstats; S.requests.unshift(m.request); if (S.requests.length > 300) S.requests.pop(); S.stats[m.service] = m.stats; pulse(m.request); reqDirty = true; break;
+    case 'cost': S.cost = m.cost; renderCost(); break;
+    case 'review': S.review = m.review; renderReview(); break;
+    case 'db': S.db = m.db; renderDb(); dbPulses(); break;
+    case 'scenarios': S.scenarios = m.scenarios; renderScen(); renderLoadgen(); break;
+    case 'chaos': (S.chaos ||= []).push(m.event); renderChaos(); break;
+    case 'journeys': S.scenario_names = m.names; $('scenpick').dataset.built = ''; renderLoadgen(); break;
+    case 'rca': S.rca = m.rca; renderReview(); break;
+    case 'api': S.api = m.api; renderReview();
+      fetch('/api/state').then(r => r.json()).then(x => { S.scenario_names = x.scenario_names; $('scenpick').dataset.built = ''; renderLoadgen(); }); break;
+    case 'loadgen': S.loadgen = m.loadgen; renderLoadgen(); break;
+  }
+}
+// full redraws drop in-flight request dots, so stats refresh the diagram at most every 3 s
+let lastDraw = 0;
+setInterval(() => {
+  const now = performance.now();
+  if (redraw) { redraw = false; draw(); showDetail(); renderResources(); lastDraw = now; }
+  if (reqDirty) { reqDirty = false; renderReqs(); renderStats(); if (now - lastDraw > 3000) { draw(); lastDraw = now; } }
+}, 400);
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onmessage = (e) => apply(JSON.parse(e.data));
+  ws.onclose = () => setTimeout(connect, 1500);
+}
+fetch('/api/state').then(r => r.json()).then(s => { Object.assign(S, s); renderAll(); connect(); });
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button, .tab').forEach(x => x.classList.remove('on'));
+  b.classList.add('on'); $(b.dataset.tab).classList.add('on');
+});
+$('logsel').onchange = renderLogs;
+$('lgbtn').onclick = () => {
+  const running = !(S.loadgen && S.loadgen.running);
+  const paths = $('paths').value.split(',').map(s => s.trim()).filter(Boolean);
+  const scenarios = [...document.querySelectorAll('.scen:checked')].map(x => x.value);
+  fetch('/api/loadgen', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
+    running, mode: $('lgmode').value, rps: +$('rps').value, paths, users: +$('users').value, shape: $('shape').value, period: +$('period').value, scenarios }) });
+};
+$('lgmode').onchange = renderLoadgen; $('shape').onchange = renderLoadgen;
+</script>
+</body>
+</html>

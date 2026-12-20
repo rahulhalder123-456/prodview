@@ -1,0 +1,33 @@
+[package]
+name = "prodview"
+version = "0.1.0"
+edition = "2021"
+description = "Simulate any backend's production cloud locally on the AWS Emulator and watch it live"
+license = "MIT"
+
+[[bin]]
+name = "prodview"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws"] }
+bcrypt = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+walkdir = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
