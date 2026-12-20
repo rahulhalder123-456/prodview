@@ -391,6 +391,13 @@ pub fn load(root: &Path) -> Result<Project> {
         if s.lang.is_none() {
             s.lang = detect_lang(&s.path);
         }
+        if s.context.is_none()
+            && s.path != root
+            && s.lang == Some(Lang::Rust)
+            && root.join("Cargo.toml").exists()
+        {
+            s.context = Some(root.clone());
+        }
         if s.dockerfile.is_none() && !s.generated_dockerfile && s.path.join("Dockerfile").exists() {
             let rel_from_root = s
                 .path
@@ -767,12 +774,20 @@ fn autodetect(root: &Path) -> Result<Vec<Service>> {
                 .filter(|m| m.join("Dockerfile").exists())
                 .cloned()
                 .collect();
+            let cargo_bins: Vec<PathBuf> = members
+                .iter()
+                .filter(|m| is_cargo_binary_crate(m))
+                .cloned()
+                .collect();
             found.retain(|d| d != root);
-            for m in if deployable.is_empty() {
-                members
-            } else {
+            let chosen = if !deployable.is_empty() {
                 deployable
-            } {
+            } else if root.join("Cargo.toml").exists() && !cargo_bins.is_empty() {
+                cargo_bins
+            } else {
+                members
+            };
+            for m in chosen {
                 if !found.contains(&m) {
                     found.push(m);
                 }
@@ -1029,6 +1044,19 @@ pub fn detect_port(dir: &Path) -> Option<u16> {
         }
     }
     None
+}
+
+/// True when a Cargo workspace member builds a runnable binary (not a pure library crate).
+fn is_cargo_binary_crate(dir: &Path) -> bool {
+    if !dir.join("Cargo.toml").exists() {
+        return false;
+    }
+    if dir.join("src/main.rs").exists() || dir.join("src/bin").is_dir() {
+        return true;
+    }
+    std::fs::read_to_string(dir.join("Cargo.toml"))
+        .map(|t| t.contains("[[bin]]"))
+        .unwrap_or(false)
 }
 
 /// Member folders a workspace root declares (globs like `apps/*` expanded one level).

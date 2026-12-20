@@ -404,11 +404,25 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
         Regex::new(r#"setGlobalPrefix\(\s*['"]([^'"]+)['"]"#).unwrap(),
         Regex::new(r#"\.use\(\s*['"](/api(?:/v\d+)?)['"]\s*,"#).unwrap(),
         Regex::new(r#"APIRouter\([^)]*prefix\s*=\s*['"]([^'"]+)['"]"#).unwrap(),
+        Regex::new(r#"\.Group\(\s*['"](/api(?:/v\d+)?)['"]\s*\)"#).unwrap(),
     ];
     let expr_re = Regex::new(r#"\.(get|post|put|patch|delete|GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\(\s*['"]([^'"]+)['"]"#).unwrap();
     let nest_ctrl = Regex::new(r#"@Controller\(\s*['"]([^'"]*)['"]"#).unwrap();
     let nest_m =
         Regex::new(r#"@(Get|Post|Put|Patch|Delete)\(\s*(?:['"]([^'"]*)['"])?\s*\)"#).unwrap();
+    let spring_cls =
+        Regex::new(r#"@RequestMapping\(\s*(?:(?:value|path)\s*=\s*)?['"]([^'"]*)['"]"#).unwrap();
+    let spring_m = Regex::new(
+        r#"@(Get|Post|Put|Patch|Delete)Mapping(?:\(\s*(?:(?:value|path)\s*=\s*)?['"]([^'"]*)['"])?"#,
+    )
+    .unwrap();
+    let go_call_re = Regex::new(
+        r#"\b([a-zA-Z_]\w*)\.([A-Z]\w*)\(\s*[a-zA-Z_]\w*\.Group\(\s*"(/[^"]*)"\s*\)\s*\)"#,
+    )
+    .unwrap();
+    let go_func_re =
+        Regex::new(r#"(?m)^func\s+([A-Z]\w*)\(\s*([a-zA-Z_]\w*)\s+\*gin\.RouterGroup\s*\)\s*\{"#)
+            .unwrap();
     let axum_re = Regex::new(r#"\.route\(\s*"([^"]+)"\s*,\s*([^\n;]+)"#).unwrap();
     let axum_m = Regex::new(r"\b(get|post|put|patch|delete)\(").unwrap();
     let actix_re = Regex::new(r#"#\[(get|post|put|patch|delete)\(\s*"([^"]+)"\s*\)\]"#).unwrap();
@@ -443,7 +457,7 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
         .filter(|e| {
             matches!(
                 e.path().extension().and_then(|x| x.to_str()),
-                Some("ts" | "js" | "rs" | "go" | "py")
+                Some("ts" | "js" | "rs" | "go" | "py" | "java" | "kt")
             )
         })
         .take(200)
@@ -457,6 +471,23 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
             .map(|e| e.path().to_path_buf())
             .collect::<Vec<_>>(),
     );
+    let mut go_mounts: BTreeMap<String, String> = BTreeMap::new(); // "pkg.Func" -> "/api/articles"
+    for e in &files {
+        if e.path().extension().and_then(|x| x.to_str()) != Some("go") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        let gp = prefix_pats[3]
+            .captures(&text)
+            .map(|c| normalize_route_path(&c[1]))
+            .unwrap_or_default();
+        for c in go_call_re.captures_iter(&text) {
+            let full = normalize_route_path(&format!("{gp}/{}", &c[3]));
+            go_mounts.insert(format!("{}.{}", &c[1], &c[2]), full);
+        }
+    }
 
     // First pass: detect global API prefix.
     for e in &files {
@@ -547,9 +578,54 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
                 }
             }
             "go" => {
-                for c in expr_re.captures_iter(body) {
-                    if c[2].starts_with('/') {
-                        add(&mut routes, &c[1], &c[2], false);
+                let pkg_name = e
+                    .path()
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mut matched_fn = false;
+                for c in go_func_re.captures_iter(body) {
+                    let key = format!("{pkg_name}.{}", &c[1]);
+                    let Some(base) = go_mounts.get(&key) else {
+                        continue;
+                    };
+                    matched_fn = true;
+                    let start = c.get(0).unwrap().end();
+                    let fn_body = &body[start
+                        ..body[start..]
+                            .find("\n}")
+                            .map(|i| start + i)
+                            .unwrap_or(body.len())];
+                    let r_re = Regex::new(&format!(
+                        r#"\b{}\.(GET|POST|PUT|PATCH|DELETE)\(\s*"([^"]*)""#,
+                        regex::escape(&c[2])
+                    ))
+                    .unwrap();
+                    for rc in r_re.captures_iter(fn_body) {
+                        let sub = &rc[2];
+                        let full = normalize_route_path(&format!("{base}/{sub}"));
+                        add(&mut routes, &rc[1], &full, false);
+                    }
+                }
+                if !matched_fn {
+                    for c in expr_re.captures_iter(body) {
+                        if c[2].starts_with('/') {
+                            add(&mut routes, &c[1], &c[2], !prefix.is_empty());
+                        }
+                    }
+                }
+            }
+            "java" | "kt" => {
+                if body.contains("Mapping") {
+                    let base = spring_cls
+                        .captures(body)
+                        .map(|c| c[1].to_string())
+                        .unwrap_or_default();
+                    for c in spring_m.captures_iter(body) {
+                        let sub = c.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let combined = format!("{base}/{sub}");
+                        add(&mut routes, &c[1], &combined, false);
                     }
                 }
             }

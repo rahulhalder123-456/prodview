@@ -121,6 +121,9 @@ enum Cmd {
         /// Sustained requests per second to price in
         #[arg(long, default_value_t = 0.0)]
         rps: f64,
+        /// Optional JSON file overriding built-in unit prices (e.g. negotiated EDP / live export)
+        #[arg(long)]
+        pricing_file: Option<PathBuf>,
     },
     /// Build, provision on the AWS Emulator, run, and open the live dashboard
     Up {
@@ -266,9 +269,20 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Plan { dir } => plan_cmd(&dir),
-        Cmd::Cost { dir, rps } => {
+        Cmd::Cost {
+            dir,
+            rps,
+            pricing_file,
+        } => {
             let p = project::load(&dir)?;
-            let c = cost::estimate(&p, rps);
+            let c = if let Some(pf) = pricing_file {
+                let prices = cost::load_prices(&pf)
+                    .with_context(|| format!("reading pricing file {}", pf.display()))?;
+                let label = format!("custom pricing file ({})", pf.display());
+                cost::estimate_with_prices(&p, rps, 0.0, &prices, &label)
+            } else {
+                cost::estimate(&p, rps)
+            };
             println!(
                 "{} — estimated monthly AWS cost ({})",
                 p.name,
@@ -282,11 +296,22 @@ async fn main() -> Result<()> {
                     l["detail"].as_str().unwrap_or("")
                 );
             }
-            println!(
-                "  {:>10.2}  TOTAL USD/month\n  {}",
-                c["total"].as_f64().unwrap_or(0.0),
-                c["note"].as_str().unwrap_or("")
-            );
+            if let Some(rng) = c["range_usd"].as_object() {
+                println!(
+                    "  {:>10.2}  TOTAL USD/month  (range ${:.2}–${:.2}, {})\n  {}",
+                    c["total"].as_f64().unwrap_or(0.0),
+                    rng.get("low").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    rng.get("high").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    c["as_of"].as_str().unwrap_or(""),
+                    c["note"].as_str().unwrap_or("")
+                );
+            } else {
+                println!(
+                    "  {:>10.2}  TOTAL USD/month\n  {}",
+                    c["total"].as_f64().unwrap_or(0.0),
+                    c["note"].as_str().unwrap_or("")
+                );
+            }
             Ok(())
         }
         Cmd::Review { dir } => {
@@ -1204,6 +1229,7 @@ async fn run_check(
     let out = serde_json::json!({
         "project": p.name, "pass": pass, "score": score, "counts": review["counts"],
         "discovery_completed": discovered, "requests_made": total_requests, "p95_ms": (max_p95 * 10.0).round() / 10.0,
+        "latency_calibration": sizing::calibrate_latency(max_p95, &p.profile, !p.databases.is_empty(), !p.caches.is_empty()),
         "journey_success": journey_pct,
         "baseline_delta": delta,
         "environment": {

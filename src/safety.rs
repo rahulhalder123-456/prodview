@@ -60,10 +60,22 @@ pub fn embedded_urls(v: &str) -> Vec<String> {
     re.find_iter(v).map(|m| m.as_str().to_string()).collect()
 }
 
+/// Strips matching surrounding single or double quotes.
+fn unquote(v: &str) -> &str {
+    let s = v.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
 /// Every host named in a URL: all hosts of a multi-host authority, plus `?host=`,
 /// `?hostaddr=`, `?hosts=`, `?server=`, and JDBC `;serverName=` / `;host=` parameters.
 pub fn hosts_of(v: &str) -> Vec<String> {
-    let v = v.trim().to_lowercase();
+    let v = unquote(v).to_lowercase();
     let v = v.strip_prefix("jdbc:").unwrap_or(&v).to_string();
     let Some(rest) = v.split("://").nth(1) else {
         return vec![];
@@ -123,7 +135,7 @@ pub fn is_local_host(h: &str) -> bool {
 
 /// Live-credential shapes that would let a simulation spend money or send things.
 pub fn is_live_secret(v: &str) -> bool {
-    let v = v.trim();
+    let v = unquote(v);
     if v.is_empty() || v.contains(char::is_whitespace) {
         return false;
     }
@@ -155,6 +167,21 @@ pub fn is_live_secret(v: &str) -> bool {
     if prefixes
         .iter()
         .any(|p| v.starts_with(p) && v.len() > p.len() + 8)
+    {
+        return true;
+    }
+    let long_prefixes = [
+        "sk-or-v1-",
+        "gsk_",
+        "xai-",
+        "whsec_",
+        "dop_v1_",
+        "pcsk_",
+        "re_",
+    ];
+    if long_prefixes
+        .iter()
+        .any(|p| v.starts_with(p) && v.len() >= p.len() + 16)
     {
         return true;
     }
@@ -233,6 +260,8 @@ const SPLIT_PREFIXES: &[&str] = &[
     "POSTGRESQL",
     "MYSQL",
     "MARIADB",
+    "MSSQL",
+    "SQLSERVER",
     "MONGO",
     "MONGODB",
     "REDIS",
@@ -247,8 +276,14 @@ const SPLIT_PREFIXES: &[&str] = &[
     "ELASTICSEARCH",
     "OPENSEARCH",
     "ES",
+    "SOLR",
     "NEO4J",
     "CASSANDRA",
+    "COUCHBASE",
+    "INFLUX",
+    "INFLUXDB",
+    "TIMESCALEDB",
+    "MEMCACHE",
     "MEMCACHED",
     "CLICKHOUSE",
     "SMTP",
@@ -361,7 +396,7 @@ pub fn mail_key_prefix(key: &str) -> Option<String> {
 /// True for split datastore/broker/mail host env keys, matched on whole prefix tokens.
 pub fn is_split_host_key(key: &str) -> bool {
     let ku = key.to_uppercase();
-    if ku == "PGHOST" {
+    if matches!(ku.as_str(), "PGHOST" | "PGHOSTADDR") {
         return true;
     }
     if is_mail_sender_key(&ku) {
@@ -682,7 +717,27 @@ mod tests {
             ("SMTP_ADDRESS", "smtp.gmail.com:587"),
             ("SMTP_HOSTNAME", "smtp.sendgrid.net"),
             ("ES_HOST", "es.prod.internal"),
+            ("PGHOSTADDR", "10.20.30.40"),
+            ("MSSQL_HOST", "sql.corp.internal"),
+            ("COUCHBASE_HOST", "cb.prod.internal"),
         ]);
-        assert_eq!(check(&mut bad, &[]).refused.len(), 3);
+        assert_eq!(check(&mut bad, &[]).refused.len(), 6);
+
+        // Quoted live secret and newer provider prefixes are blanked.
+        let mut sec = env(&[
+            ("OPENROUTER_KEY", "\"sk-or-v1-1234567890abcdef123456\""),
+            ("GROQ_API_KEY", "gsk_1234567890abcdef123456"),
+            ("XAI_API_KEY", "xai-1234567890abcdef123456"),
+            ("STRIPE_WEBHOOK_SECRET", "whsec_1234567890abcdef123456"),
+            ("DO_TOKEN", "dop_v1_1234567890abcdef123456"),
+            ("PINECONE_API_KEY", "pcsk_1234567890abcdef123456"),
+            ("RESEND_API_KEY", "re_1234567890abcdef123456"),
+        ]);
+        let v = check(&mut sec, &[]);
+        assert_eq!(v.blanked.len(), 7, "{:?}", v.blanked);
+        assert!(sec.values().all(String::is_empty));
+        assert!(!is_local_host("::ffff:169.254.169.254"));
+        assert!(!is_local_host("127.0.0.1.nip.io"));
+        assert!(!is_local_host("0x7f000001"));
     }
 }

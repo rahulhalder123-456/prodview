@@ -154,13 +154,24 @@ fn plural(name: &str) -> String {
     }
 }
 
-/// Every mongoose model defined in the service's code.
+/// Every MongoDB model defined in the service's code:
+/// Mongoose (`new Schema`), Prisma (`provider = "mongodb"`), and Python Beanie/MongoEngine (`Document`).
 pub fn models(dir: &Path) -> Vec<Model> {
     let schema_re = Regex::new(r"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*new\s+(?:mongoose\.)?Schema(?:<[^>]*>)?\s*\(\s*\{").unwrap();
     let model_re = Regex::new(
         r#"model\s*(?:<[^>]*>)?\s*\(\s*["']([A-Za-z0-9_]+)["']\s*,\s*([A-Za-z_$][A-Za-z0-9_$]*)"#,
     )
     .unwrap();
+    let prisma_provider_re = Regex::new(r#"provider\s*=\s*"mongodb""#).unwrap();
+    let prisma_enum_re = Regex::new(r"(?s)\benum\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}").unwrap();
+    let prisma_model_re = Regex::new(r"(?s)\bmodel\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}").unwrap();
+    let py_class_re =
+        Regex::new(r"(?m)^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\bDocument\b[^)]*\)\s*:")
+            .unwrap();
+    let py_annot_re =
+        Regex::new(r"^\s{4}([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([A-Za-z0-9_\[\], |'\x22]+)").unwrap();
+    let py_field_re =
+        Regex::new(r"^\s{4}([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*([A-Za-z0-9_.]*Field)\(").unwrap();
     let mut out = vec![];
     for e in walkdir::WalkDir::new(dir)
         .max_depth(8)
@@ -171,15 +182,163 @@ pub fn models(dir: &Path) -> Vec<Model> {
         if p.components().any(|c| {
             matches!(
                 c.as_os_str().to_str(),
-                Some("node_modules" | ".git" | "dist" | "build" | "test" | "tests")
+                Some(
+                    "node_modules"
+                        | ".git"
+                        | "dist"
+                        | "build"
+                        | "test"
+                        | "tests"
+                        | ".venv"
+                        | "venv"
+                )
             )
         }) {
             continue;
         }
-        if !matches!(
-            p.extension().and_then(|x| x.to_str()),
-            Some("js" | "ts" | "mjs" | "cjs")
-        ) {
+        let fname = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+        if fname == "schema.prisma" {
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if !prisma_provider_re.is_match(&text) {
+                continue;
+            }
+            let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for c in prisma_enum_re.captures_iter(&text) {
+                let vals: Vec<String> = c[2]
+                    .lines()
+                    .map(|l| l.split("//").next().unwrap_or("").trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !vals.is_empty() {
+                    enums.insert(c[1].to_string(), vals);
+                }
+            }
+            for c in prisma_model_re.captures_iter(&text) {
+                let name = c[1].to_string();
+                let mut fields = vec![];
+                for line in c[2].lines() {
+                    let clean = line.split("//").next().unwrap_or("").trim();
+                    if clean.is_empty() || clean.starts_with("@@") || clean.contains("@id") {
+                        continue;
+                    }
+                    let mut parts = clean.split_whitespace();
+                    let (Some(fk), Some(ft)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let base = ft.trim_end_matches('?').trim_end_matches("[]");
+                    let kind = if ft.ends_with("[]") {
+                        Kind::Array
+                    } else if let Some(ev) = enums.get(base) {
+                        Kind::Enum(ev.clone())
+                    } else {
+                        match base {
+                            "String" => Kind::Str,
+                            "Int" | "BigInt" | "Float" | "Decimal" => Kind::Num,
+                            "Boolean" => Kind::Bool,
+                            "DateTime" => Kind::Date,
+                            _ => Kind::Other,
+                        }
+                    };
+                    if kind != Kind::Other {
+                        fields.push((fk.to_string(), kind));
+                    }
+                }
+                if !fields.is_empty() {
+                    out.push(Model {
+                        collection: plural(&name),
+                        name,
+                        fields,
+                    });
+                }
+            }
+            continue;
+        }
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if ext == "py" {
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if !text.contains("Document") {
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            for c in py_class_re.captures_iter(&text) {
+                let name = c[1].to_string();
+                let start_line = text[..c.get(0).unwrap().end()].lines().count();
+                let mut fields = vec![];
+                for line in lines.iter().skip(start_line) {
+                    if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with('\t')
+                    {
+                        break;
+                    }
+                    if let Some(a) = py_annot_re.captures(line) {
+                        let fk = a[1].to_string();
+                        if fk == "id" || fk == "class" || fk.starts_with('_') {
+                            continue;
+                        }
+                        let ty = a[2].to_lowercase();
+                        let kind = if ty.starts_with("list[") || ty.contains("list[") {
+                            Kind::Array
+                        } else if ty.contains("str") || ty.contains("emailstr") {
+                            Kind::Str
+                        } else if ty.contains("int")
+                            || ty.contains("float")
+                            || ty.contains("decimal")
+                        {
+                            Kind::Num
+                        } else if ty.contains("bool") {
+                            Kind::Bool
+                        } else if ty.contains("datetime") || ty.contains("date") {
+                            Kind::Date
+                        } else {
+                            Kind::Other
+                        };
+                        if kind != Kind::Other {
+                            fields.push((fk, kind));
+                        }
+                    } else if let Some(f) = py_field_re.captures(line) {
+                        let fk = f[1].to_string();
+                        if fk == "id" || fk.starts_with('_') {
+                            continue;
+                        }
+                        let ty = f[2].to_lowercase();
+                        let kind = if ty.contains("list") {
+                            Kind::Array
+                        } else if ty.contains("int")
+                            || ty.contains("float")
+                            || ty.contains("decimal")
+                        {
+                            Kind::Num
+                        } else if ty.contains("bool") {
+                            Kind::Bool
+                        } else if ty.contains("date") {
+                            Kind::Date
+                        } else if ty.contains("string")
+                            || ty.contains("email")
+                            || ty.contains("url")
+                        {
+                            Kind::Str
+                        } else {
+                            Kind::Other
+                        };
+                        if kind != Kind::Other {
+                            fields.push((fk, kind));
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    out.push(Model {
+                        collection: plural(&name),
+                        name,
+                        fields,
+                    });
+                }
+            }
+            continue;
+        }
+        if !matches!(ext, "js" | "ts" | "mjs" | "cjs") {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(p) else {

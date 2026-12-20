@@ -86,7 +86,7 @@ pub fn routes_avoiding(p: &Project, aws_port: u16, mail_port: u16) -> Vec<Route>
         }
     }
     // longest prefix first
-    r.sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+    r.sort_by_key(|a| std::cmp::Reverse(a.prefix.len()));
     r
 }
 

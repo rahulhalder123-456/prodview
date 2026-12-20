@@ -388,7 +388,8 @@ fn learned(c: &Value, prof: &Value, joint: Option<(&str, &Value)>, salt: u32) ->
         }
     } else if let Some(t) = prof["true"].as_f64() {
         format!("({bucket} < {})", (t * 1000.0).round() as i64)
-    } else if let Some(d) = prof["age_days"].as_array().filter(|a| a.len() == 11) {
+    } else {
+        let d = prof["age_days"].as_array().filter(|a| a.len() == 11)?;
         let d: Vec<f64> = d.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
         let days = decile_expr(&d, salt);
         if dt == "date" {
@@ -402,8 +403,6 @@ fn learned(c: &Value, prof: &Value, joint: Option<(&str, &Value)>, salt: u32) ->
         } else {
             format!("(now() - make_interval(secs => ({days}) * 86400))")
         }
-    } else {
-        return None;
     };
     let null = prof["null"].as_f64().unwrap_or(0.0);
     if null > 0.001 && c["nullable"].as_bool() == Some(true) {

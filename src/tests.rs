@@ -1349,3 +1349,255 @@ async fn loadgen_refuses_to_start_while_services_are_building() {
         .send()
         .await;
 }
+
+#[test]
+fn non_mongoose_mongo_schemas_prisma_and_beanie_are_parsed() {
+    let dir = fixture(
+        "mongo-alt",
+        &[
+            (
+                "prisma/schema.prisma",
+                "datasource db {\n  provider = \"mongodb\"\n  url = env(\"DATABASE_URL\")\n}\nenum Role {\n  USER\n  ADMIN\n}\nmodel Account {\n  id String @id @map(\"_id\")\n  email String\n  role Role\n  credits Int\n}\n",
+            ),
+            (
+                "app/models.py",
+                "from beanie import Document\n\nclass Product(Document):\n    name: str\n    price: float\n    active: bool\n",
+            ),
+        ],
+    );
+    let models = crate::mongoschema::models(&dir);
+    let acct = models
+        .iter()
+        .find(|m| m.name == "Account")
+        .expect("Prisma mongo model");
+    assert_eq!(acct.collection, "accounts");
+    assert!(acct.fields.iter().any(|(k, v)| k == "role"
+        && *v == crate::mongoschema::Kind::Enum(vec!["USER".into(), "ADMIN".into()])));
+    let prod = models
+        .iter()
+        .find(|m| m.name == "Product")
+        .expect("Beanie Document model");
+    assert_eq!(prod.collection, "products");
+    assert!(prod
+        .fields
+        .iter()
+        .any(|(k, v)| k == "price" && *v == crate::mongoschema::Kind::Num));
+    let js = crate::mongoschema::script(&models, 5);
+    assert!(js.contains("\"accounts\"") && js.contains("\"products\""));
+}
+
+#[test]
+fn review_flags_debug_cors_dev_env_and_low_redis_hit_rate() {
+    let dir = fixture(
+        "rev-hygiene",
+        &[
+            ("Dockerfile", "FROM node:22\nEXPOSE 3000\n"),
+            (".env", "DEBUG=true\nCORS_ORIGIN=*\nNODE_ENV=development\n"),
+        ],
+    );
+    let p = load(&dir);
+    let hub = crate::hub::Hub::new();
+    hub.set_db(serde_json::json!({
+        "redis": {"cache": {"ops": 50.0, "hit_rate": 42.0}}
+    }));
+    let r = crate::review::review(&p, &hub);
+    let titles: Vec<&str> = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["title"].as_str())
+        .collect();
+    assert!(
+        titles.iter().any(|t| t.contains("enables debug mode")),
+        "{titles:?}"
+    );
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.contains("allows any browser origin")),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().any(|t| t.contains("NODE_ENV=development")),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().any(|t| t.contains("cache hit rate 42.0%")),
+        "{titles:?}"
+    );
+}
+
+#[test]
+fn cost_custom_pricing_override_and_latency_calibration() {
+    let dir = fixture(
+        "cost-cal",
+        &[
+            ("Dockerfile", "FROM alpine\nEXPOSE 3000\n"),
+            (
+                "prodview.toml",
+                "name = \"cal\"\nprofile = \"standard\"\n[[service]]\nname = \"api\"\npath = \".\"\n[[database]]\nname = \"db\"\nengine = \"postgres\"\n[[cache]]\nname = \"c\"\n",
+            ),
+            (
+                "prices.json",
+                r#"{"nat_gw_hour": 0.0, "fargate_vcpu_hour": 0.01}"#,
+            ),
+        ],
+    );
+    let p = load(&dir);
+    let base = crate::cost::estimate_with_bytes(&p, 10.0, 2048.0);
+    let custom_prices = crate::cost::load_prices(&dir.join("prices.json")).unwrap();
+    let custom = crate::cost::estimate_with_prices(&p, 10.0, 2048.0, &custom_prices, "custom");
+    assert!(
+        custom["total"].as_f64().unwrap() < base["total"].as_f64().unwrap(),
+        "custom override should lower total: {} vs {}",
+        custom["total"],
+        base["total"]
+    );
+    let cal = crate::sizing::calibrate_latency(10.0, "standard", true, true);
+    assert!(
+        cal["estimated_aws_intra_region_p95_ms"]["mid"]
+            .as_f64()
+            .unwrap()
+            > 10.0
+    );
+    assert_eq!(cal["modeled_hops_ms"]["alb"].as_f64(), Some(2.0));
+    assert_eq!(cal["modeled_hops_ms"]["db_rtt"].as_f64(), Some(1.8));
+    assert_eq!(cal["modeled_hops_ms"]["cache_rtt"].as_f64(), Some(0.6));
+}
+
+#[test]
+fn go_dockerfile_detects_custom_cmd_subdir() {
+    let dir = fixture(
+        "go-cmd",
+        &[
+            ("go.mod", "module example.com/app\n\ngo 1.24\n"),
+            ("cmd/conduit/main.go", "package main\nfunc main() {}\n"),
+        ],
+    );
+    let p = load(&dir);
+    let df = crate::runtime::generated_dockerfile_for_tests(&p.services[0]).unwrap();
+    assert!(df.contains("FROM golang:1.24-alpine"), "{df}");
+    assert!(df.contains("./cmd/conduit"), "{df}");
+}
+
+#[test]
+fn real_repo_bugs_cargo_bins_cgo_sqlite_spring_jdbc_and_scheme_prefixes() {
+    // 1. Bare scheme prefixes & CORS allowlists are not external datastores or mock APIs.
+    assert_eq!(
+        crate::analyze::classify("POSTGRES_ASYNC_PREFIX", "postgresql+asyncpg://"),
+        None
+    );
+    assert_eq!(
+        crate::analyze::classify("CORS_ORIGINS", "http://localhost:3000,https://app.foo.com"),
+        None
+    );
+    assert_eq!(
+        crate::analyze::classify("DATABASE_URL", "postgresql+asyncpg://u:p@db.prod:5432/app"),
+        Some("postgres")
+    );
+
+    // 2. Go SQLite enables CGO + gcc musl-dev.
+    let go_dir = fixture(
+        "go-sqlite",
+        &[
+            (
+                "go.mod",
+                "module example.com/gin\n\ngo 1.21\nrequire gorm.io/driver/sqlite v1.5.7\n",
+            ),
+            ("hello.go", "package main\nfunc main() {}\n"),
+        ],
+    );
+    let go_p = load(&go_dir);
+    let go_df = crate::runtime::generated_dockerfile_for_tests(&go_p.services[0]).unwrap();
+    assert!(
+        go_df.contains("CGO_ENABLED=1") && go_df.contains("gcc musl-dev"),
+        "{go_df}"
+    );
+
+    // 3. Cargo workspace selects runnable binary crates, not pure libraries.
+    let rs_dir = fixture(
+        "rs-ws",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/api-bin\", \"crates/core-lib\"]\n",
+            ),
+            (
+                "crates/api-bin/Cargo.toml",
+                "[package]\nname = \"api-bin\"\nversion = \"0.1.0\"\n",
+            ),
+            ("crates/api-bin/src/main.rs", "fn main() {}\n"),
+            (
+                "crates/core-lib/Cargo.toml",
+                "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+            ),
+            ("crates/core-lib/src/lib.rs", "pub fn x() {}\n"),
+        ],
+    );
+    let rs_p = load(&rs_dir);
+    assert_eq!(rs_p.services.len(), 1);
+    assert_eq!(rs_p.services[0].name, "api-bin");
+    assert!(rs_p.services[0].context.is_some());
+    let rs_df = crate::runtime::generated_dockerfile_for_tests(&rs_p.services[0]).unwrap();
+    assert!(
+        rs_df.contains("cargo build --release --bin api-bin"),
+        "{rs_df}"
+    );
+
+    // 4. Spring Boot gets SPRING_DATASOURCE_URL wired to local DB port.
+    let sb_dir = fixture(
+        "sb-jdbc",
+        &[
+            ("pom.xml", "<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>"),
+            ("docker-compose.yml", "services:\n  postgres:\n    image: postgres:16-alpine\n"),
+        ],
+    );
+    let sb_p = load(&sb_dir);
+    let env =
+        crate::provision::service_env(&sb_p, 0, &crate::aws::Aws::for_tests(), &BTreeMap::new());
+    assert_eq!(
+        env.get("SPRING_DATASOURCE_URL").map(String::as_str),
+        Some(
+            format!(
+                "jdbc:postgresql://127.0.0.1:{}/app",
+                crate::plan::db_port_for("postgres", 0)
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn source_route_scanner_handles_go_gin_groups_and_spring_boot() {
+    let dir = fixture(
+        "go-java-routes",
+        &[
+            (
+                "main.go",
+                "package main\nfunc main() {\n  v1 := r.Group(\"/api\")\n  articles.ArticlesAnon(v1.Group(\"/articles\"))\n  articles.TagsAnon(v1.Group(\"/tags\"))\n}\n",
+            ),
+            (
+                "articles/routers.go",
+                "package articles\nfunc ArticlesAnon(router *gin.RouterGroup) {\n  router.GET(\"\", list)\n  router.GET(\"/:slug\", get)\n}\nfunc TagsAnon(router *gin.RouterGroup) {\n  router.GET(\"\", tags)\n}\n",
+            ),
+            (
+                "src/main/java/BookController.java",
+                "@RestController\n@RequestMapping(\"/api/books\")\nclass BookController {\n  @GetMapping\n  List<Book> all() {}\n  @GetMapping(\"/{id}\")\n  Book one() {}\n  @PostMapping\n  Book create() {}\n}\n",
+            ),
+        ],
+    );
+    let r = crate::discover::scan_source_routes(&dir);
+    for want in [
+        ("get", "/api/articles"),
+        ("get", "/api/articles/{slug}"),
+        ("get", "/api/tags"),
+        ("get", "/api/books"),
+        ("get", "/api/books/{id}"),
+        ("post", "/api/books"),
+    ] {
+        assert!(
+            r.contains(&(want.0.to_string(), want.1.to_string())),
+            "{want:?} missing in {r:?}"
+        );
+    }
+}

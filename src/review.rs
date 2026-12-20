@@ -429,6 +429,22 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
             }
         }
     }
+    if let Some(rd) = snap["db"]["redis"].as_object() {
+        for (name, d) in rd {
+            let ops = d["ops"].as_f64().unwrap_or(0.0);
+            let hit = d["hit_rate"].as_f64().unwrap_or(100.0);
+            if ops > 5.0 && hit < 80.0 {
+                out.push(f(
+                    "medium",
+                    "database",
+                    format!("{name} (Redis): cache hit rate {hit:.1}%"),
+                    "Most lookups miss Redis and fall through to the database.".into(),
+                    "Check TTLs, key naming, or whether eviction is dropping hot keys.".into(),
+                    0.0,
+                ));
+            }
+        }
+    }
     // --- user journeys (live) ---
     for sc in snap["scenarios"]["list"].as_array().into_iter().flatten() {
         let (it, failed) = (
@@ -468,6 +484,49 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
             .map(|f| crate::runtime::read_env_file(&s.path.join(f)))
             .unwrap_or_default();
         env.extend(s.env.clone());
+        for (k, v) in &env {
+            let ku = k.to_uppercase();
+            let vl = v.trim().to_lowercase();
+            if matches!(
+                ku.as_str(),
+                "DEBUG" | "FLASK_DEBUG" | "APP_DEBUG" | "DJANGO_DEBUG"
+            ) && matches!(vl.as_str(), "true" | "1" | "yes" | "on")
+            {
+                out.push(f(
+                    "medium",
+                    "security",
+                    format!("{}: {k}={v} enables debug mode", s.name),
+                    "Debug mode can expose stack traces, secrets, or interactive debuggers.".into(),
+                    format!("Set {k}=false in production."),
+                    0.0,
+                ));
+            }
+            if matches!(
+                ku.as_str(),
+                "CORS_ORIGIN" | "CORS_ORIGINS" | "ALLOWED_ORIGINS" | "ACCESS_CONTROL_ALLOW_ORIGIN"
+            ) && vl == "*"
+            {
+                out.push(f(
+                    "medium",
+                    "security",
+                    format!("{}: {k}=* allows any browser origin", s.name),
+                    "Wildcard CORS lets arbitrary sites call your API from a user's browser."
+                        .into(),
+                    "Restrict CORS to your explicit production frontend domain(s).".into(),
+                    0.0,
+                ));
+            }
+            if matches!(ku.as_str(), "NODE_ENV" | "APP_ENV") && vl == "development" {
+                out.push(f(
+                    "low",
+                    "operations",
+                    format!("{}: {k}=development", s.name),
+                    "Frameworks disable caching, minification, and hardened error output in dev mode.".into(),
+                    format!("Set {k}=production for production deployments."),
+                    0.0,
+                ));
+            }
+        }
         let verdict = crate::safety::check(&mut env, &[]);
         if !verdict.refused.is_empty() {
             let keys: Vec<&str> = verdict.refused.iter().map(|(k, _)| k.as_str()).collect();

@@ -1077,24 +1077,64 @@ fn generated_dockerfile(s: &Service) -> Result<String> {
         }
         Some(Lang::Go) => {
             let gv = go_version(&s.path);
+            let gomod = std::fs::read_to_string(s.path.join("go.mod")).unwrap_or_default();
+            let needs_cgo = gomod.contains("go-sqlite3") || gomod.contains("driver/sqlite");
+            let cgo_pkgs = if needs_cgo { " gcc musl-dev" } else { "" };
+            let cgo_flag = if needs_cgo { "1" } else { "0" };
+            let has_root_main = std::fs::read_dir(&s.path)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.path().extension().is_some_and(|x| x == "go")
+                        && !e.file_name().to_string_lossy().ends_with("_test.go")
+                        && std::fs::read_to_string(e.path())
+                            .map(|t| t.contains("package main"))
+                            .unwrap_or(false)
+                });
             let target = ["cmd/server", "cmd/api", "cmd/app", "."]
                 .into_iter()
-                .find(|p| *p == "." || s.path.join(p).is_dir())
-                .unwrap_or(".");
+                .find(|p| {
+                    (*p == "." && has_root_main) || (*p != "." && s.path.join(p).is_dir())
+                })
+                .map(String::from)
+                .or_else(|| {
+                    std::fs::read_dir(s.path.join("cmd"))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok())
+                        .find(|e| e.path().is_dir() && e.path().join("main.go").exists())
+                        .map(|e| format!("cmd/{}", e.file_name().to_string_lossy()))
+                })
+                .unwrap_or_else(|| ".".into());
             let pkg_path = if target == "." { ".".into() } else { format!("./{target}") };
             format!(
-                "FROM golang:{gv}-alpine AS b\nRUN apk add --no-cache git ca-certificates\nWORKDIR /src\nCOPY . .\nRUN CGO_ENABLED=0 go build -o /app {pkg_path}\nFROM alpine:latest\nRUN apk add --no-cache ca-certificates\nCOPY --from=b /app /app\nCMD [\"/app\"]\n"
+                "FROM golang:{gv}-alpine AS b\nRUN apk add --no-cache git ca-certificates{cgo_pkgs}\nWORKDIR /src\nCOPY . .\nRUN CGO_ENABLED={cgo_flag} go build -o /app {pkg_path}\nFROM alpine:latest\nRUN apk add --no-cache ca-certificates\nCOPY --from=b /app /app\nCMD [\"/app\"]\n"
             )
         }
         Some(Lang::Rust) => {
-            let rust_tag = rust_image_tag(&s.path);
-            let offline = if has(".sqlx") || has("sqlx-data.json") { "ENV SQLX_OFFLINE=true\n" } else { "" };
-            let copy_bin = match rust_binary_name(&s.path) {
+            let rust_tag = rust_image_tag(s.context.as_deref().unwrap_or(&s.path));
+            let offline = if has(".sqlx")
+                || has("sqlx-data.json")
+                || s.context
+                    .as_ref()
+                    .is_some_and(|c| c.join(".sqlx").exists() || c.join("sqlx-data.json").exists())
+            {
+                "ENV SQLX_OFFLINE=true\n"
+            } else {
+                ""
+            };
+            let bin_name = rust_binary_name(&s.path);
+            let build_flag = match (&s.context, &bin_name) {
+                (Some(_), Some(name)) => format!(" --bin {name}"),
+                _ => String::new(),
+            };
+            let copy_bin = match bin_name {
                 Some(name) => format!("cp target/release/{name} /app"),
                 None => "find target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.d' -exec cp {} /app \\; -quit".into(),
             };
             format!(
-                "FROM rust:{rust_tag} AS b\nRUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*\nWORKDIR /src\nCOPY . .\n{offline}RUN cargo build --release && {copy_bin}\nFROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*\nCOPY --from=b /app /app\n{}\n",
+                "FROM rust:{rust_tag} AS b\nRUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*\nWORKDIR /src\nCOPY . .\n{offline}RUN cargo build --release{build_flag} && {copy_bin}\nFROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*\nCOPY --from=b /app /app\n{}\n",
                 shell(cmd("/app"))
             )
         }
@@ -1150,7 +1190,16 @@ pub async fn build_service(s: &Service, names: &Names, hub: &Hub) -> Result<Stri
                 .spawn()?;
             stream_child(&mut child, hub, &s.name).await
         }
-        None => build_with_stdin(&tag, &s.path, &generated_dockerfile(s)?, hub, &s.name).await,
+        None => {
+            build_with_stdin(
+                &tag,
+                s.context.as_ref().unwrap_or(&s.path),
+                &generated_dockerfile(s)?,
+                hub,
+                &s.name,
+            )
+            .await
+        }
     };
     // the project's own Dockerfile failed (old base image, missing build files …):
     // retry once with an image generated from the detected language, and say so

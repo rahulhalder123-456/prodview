@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 const HOURS: f64 = 730.0;
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Prices {
     pub nat_gw_hour: f64,
     pub nat_gb: f64,
@@ -27,6 +29,36 @@ pub struct Prices {
     pub sns_per_million: f64,
     pub logs_ingest_gb: f64,
     pub ecr_gb_month: f64,
+}
+
+impl Default for Prices {
+    fn default() -> Self {
+        Self {
+            nat_gw_hour: PRICES.nat_gw_hour,
+            nat_gb: PRICES.nat_gb,
+            nat_instance_hour: PRICES.nat_instance_hour,
+            alb_hour: PRICES.alb_hour,
+            alb_lcu_hour: PRICES.alb_lcu_hour,
+            ipv4_hour: PRICES.ipv4_hour,
+            fargate_vcpu_hour: PRICES.fargate_vcpu_hour,
+            fargate_gb_hour: PRICES.fargate_gb_hour,
+            arm_discount: PRICES.arm_discount,
+            eks_cluster_hour: PRICES.eks_cluster_hour,
+            rds_gp3_gb_month: PRICES.rds_gp3_gb_month,
+            secret_month: PRICES.secret_month,
+            s3_gb_month: PRICES.s3_gb_month,
+            sqs_per_million: PRICES.sqs_per_million,
+            sns_per_million: PRICES.sns_per_million,
+            logs_ingest_gb: PRICES.logs_ingest_gb,
+            ecr_gb_month: PRICES.ecr_gb_month,
+        }
+    }
+}
+
+/// Loads partial or full JSON pricing overrides (e.g. negotiated EDP or live AWS Pricing export).
+pub fn load_prices(path: &std::path::Path) -> anyhow::Result<Prices> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&text)?)
 }
 
 pub const PRICES: Prices = Prices {
@@ -53,8 +85,7 @@ fn line(item: &str, detail: String, monthly: f64) -> Value {
     json!({"item": item, "detail": detail, "monthly": (monthly * 100.0).round() / 100.0})
 }
 
-fn price(p: &Project, profile: &str, rps: f64, avg_bytes: f64) -> (f64, Vec<Value>) {
-    let pr = &PRICES;
+fn price(p: &Project, profile: &str, rps: f64, avg_bytes: f64, pr: &Prices) -> (f64, Vec<Value>) {
     let z = sizing(profile);
     let f = region_factors(&p.region);
     let mut lines = vec![];
@@ -232,8 +263,24 @@ pub fn estimate(p: &Project, rps: f64) -> Value {
 
 /// Same as `estimate`, using observed average response bytes when available.
 pub fn estimate_with_bytes(p: &Project, rps: f64, avg_bytes: f64) -> Value {
-    let (total, lines) = price(p, &p.profile, rps, avg_bytes);
-    let profiles: Vec<Value> = PROFILES.iter().map(|name| json!({"profile": name, "total": price(p, name, rps, avg_bytes).0, "active": *name == p.profile})).collect();
+    estimate_with_prices(p, rps, avg_bytes, &PRICES, crate::sizing::PRICING_AS_OF)
+}
+
+/// Estimates cost using explicit pricing rates (for `--pricing-file` overrides and tests).
+pub fn estimate_with_prices(
+    p: &Project,
+    rps: f64,
+    avg_bytes: f64,
+    pr: &Prices,
+    as_of: &str,
+) -> Value {
+    let (total, lines) = price(p, &p.profile, rps, avg_bytes, pr);
+    let profiles: Vec<Value> = PROFILES
+        .iter()
+        .map(|name| {
+            json!({"profile": name, "total": price(p, name, rps, avg_bytes, pr).0, "active": *name == p.profile})
+        })
+        .collect();
     let low = (total * 0.85 * 100.0).round() / 100.0;
     let high = (total * 1.35 * 100.0).round() / 100.0;
     json!({
@@ -242,7 +289,7 @@ pub fn estimate_with_bytes(p: &Project, rps: f64, avg_bytes: f64) -> Value {
         "profile": p.profile,
         "profiles": profiles,
         "currency": "USD",
-        "as_of": crate::sizing::PRICING_AS_OF,
+        "as_of": as_of,
         "bytes_source": if avg_bytes > 0.0 { format!("observed ({:.1} KB/req)", avg_bytes / 1024.0) } else { "assumed 10 KB/req".into() },
         "region": format!("{} (approximate list prices, not live)", p.region),
         "rps": rps,

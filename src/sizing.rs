@@ -185,3 +185,34 @@ pub fn region_factors(region: &str) -> RegionFactors {
         },
     }
 }
+
+/// Hop-budget model separating measured local app latency from typical intra-region AWS network hops.
+/// Reported alongside raw laptop latency for calibration context; not a live AWS benchmark.
+pub fn calibrate_latency(
+    laptop_p95_ms: f64,
+    profile: &str,
+    has_db: bool,
+    has_cache: bool,
+) -> serde_json::Value {
+    let alb_ms = 2.0; // client/edge -> ALB -> target intra-AZ
+    let db_rtt_ms = if has_db {
+        if sizing(profile).db_multi_az {
+            1.8
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    };
+    let cache_rtt_ms = if has_cache { 0.6 } else { 0.0 };
+    let overhead = alb_ms + db_rtt_ms + cache_rtt_ms;
+    let mid = ((laptop_p95_ms + overhead) * 10.0).round() / 10.0;
+    let low = ((laptop_p95_ms + overhead * 0.6) * 10.0).round() / 10.0;
+    let high = ((laptop_p95_ms * 1.4 + overhead * 2.5) * 10.0).round() / 10.0;
+    serde_json::json!({
+        "laptop_p95_ms": (laptop_p95_ms * 10.0).round() / 10.0,
+        "estimated_aws_intra_region_p95_ms": {"low": low, "mid": mid, "high": high},
+        "modeled_hops_ms": {"alb": alb_ms, "db_rtt": db_rtt_ms, "cache_rtt": cache_rtt_ms},
+        "note": "Hop-budget model only (adds ALB + intra-region DB/cache RTT to measured local p95); not a live AWS measurement or internet edge latency."
+    })
+}

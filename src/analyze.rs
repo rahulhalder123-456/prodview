@@ -40,29 +40,44 @@ fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
 
+/// Keys that list inbound browser origins, not outbound APIs to redirect to the mock.
+pub fn is_cors_allowlist_key(key: &str) -> bool {
+    matches!(
+        key.to_uppercase().as_str(),
+        "CORS_ORIGIN"
+            | "CORS_ORIGINS"
+            | "ALLOWED_ORIGINS"
+            | "ACCESS_CONTROL_ALLOW_ORIGIN"
+            | "CSRF_TRUSTED_ORIGINS"
+    )
+}
+
 /// What an env value points at, if it is a connection string or URL.
 pub fn classify(key: &str, value: &str) -> Option<&'static str> {
     let v = value.trim().to_lowercase();
     let k = key.to_uppercase();
-    if v.is_empty() {
+    if v.is_empty() || is_cors_allowlist_key(&k) {
         return None;
     }
     let v_nojdbc = v.strip_prefix("jdbc:").unwrap_or(&v);
     let scheme = |p: &str| {
         v_nojdbc.starts_with(&format!("{p}://")) || v_nojdbc.starts_with(&format!("{p}+"))
     };
-    if scheme("postgres") || scheme("postgresql") || k == "PGHOST" {
+    let has_host = v_nojdbc.contains("://")
+        && crate::safety::hosts_of(&v)
+            .iter()
+            .any(|h| !h.trim().is_empty());
+    if (scheme("postgres") || scheme("postgresql")) && has_host || k == "PGHOST" {
         Some("postgres")
-    } else if scheme("mysql") || scheme("mysql2") || scheme("mariadb") {
+    } else if (scheme("mysql") || scheme("mysql2") || scheme("mariadb")) && has_host {
         Some("mysql")
-    } else if scheme("mongodb") || v_nojdbc.starts_with("mongodb+srv://") {
+    } else if (scheme("mongodb") || v_nojdbc.starts_with("mongodb+srv://")) && has_host {
         Some("mongodb")
-    } else if scheme("redis") || scheme("rediss") || scheme("valkey") {
+    } else if (scheme("redis") || scheme("rediss") || scheme("valkey")) && has_host {
         Some("redis")
-    } else if scheme("amqp") || scheme("amqps") {
+    } else if (scheme("amqp") || scheme("amqps")) && has_host {
         Some("rabbitmq")
-    } else if scheme("smtp")
-        || scheme("smtps")
+    } else if (scheme("smtp") || scheme("smtps")) && has_host
         || (crate::safety::is_mail_host_key(&k)
             && !crate::safety::is_email_address(&v)
             && !crate::safety::is_non_host_value(&v))
@@ -70,10 +85,11 @@ pub fn classify(key: &str, value: &str) -> Option<&'static str> {
         Some("smtp")
     } else if k.contains("KAFKA_BROKERS") || k.contains("KAFKA_BOOTSTRAP") {
         Some("kafka")
-    } else if v.contains("http://")
+    } else if (v.contains("http://")
         || v.contains("https://")
         || v.contains("ws://")
-        || v.contains("wss://")
+        || v.contains("wss://"))
+        && has_host
     {
         Some("http")
     } else {

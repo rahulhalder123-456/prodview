@@ -890,6 +890,9 @@ pub fn service_env(
     // simulation does not own → the local one of the same kind (wired values come later)
     let url_re = regex::Regex::new(r"(?i)^([a-z0-9+]+://)(?:([^@/]*)@)?([^/?]+)(.*)$").unwrap();
     for (k, v) in env.iter_mut() {
+        if crate::analyze::is_cors_allowlist_key(k) {
+            continue;
+        }
         if crate::safety::is_mail_prefix_key(k) && crate::safety::is_email_address(v) {
             if let Some((local, domain)) = v.trim().split_once('@') {
                 if !crate::safety::is_local_host(domain) {
@@ -1059,6 +1062,15 @@ pub fn service_env(
                 };
                 env.insert(k.clone(), v);
             }
+        }
+        if !is_mongo && project.analysis.frameworks.contains("Spring Boot") {
+            let jdbc_engine = if is_mysql { "mysql" } else { "postgresql" };
+            env.entry("SPRING_DATASOURCE_URL".into())
+                .or_insert_with(|| format!("jdbc:{jdbc_engine}://127.0.0.1:{port}/{dbname}"));
+            env.entry("SPRING_DATASOURCE_USERNAME".into())
+                .or_insert_with(|| user.to_string());
+            env.entry("SPRING_DATASOURCE_PASSWORD".into())
+                .or_insert_with(|| "prodview".to_string());
         }
     }
     for (i, c) in project
