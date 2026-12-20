@@ -395,7 +395,135 @@ pub async fn infer(c: &Ctx<'_>) -> Option<(Scenario, String)> {
             }
         }
     }
+    if let Some(found) = registered(c, &all).await {
+        return Some(found);
+    }
     minted(c, &all).await
+}
+
+/// Dotted path to the first JWT-looking string in a response (e.g. `token.accessToken`).
+fn jwt_path(v: &Value, prefix: &str) -> Option<String> {
+    match v {
+        Value::String(s) if s.split('.').count() == 3 && s.len() > 30 && !s.contains(' ') => {
+            Some(prefix.trim_start_matches('.').to_string())
+        }
+        Value::Object(m) => m
+            .iter()
+            .find_map(|(k, x)| jwt_path(x, &format!("{prefix}.{k}"))),
+        _ => None,
+    }
+}
+
+/// No account to log in with (e.g. MongoDB, or an empty user table): sign up a pool of
+/// test accounts through the app's own sign-up route, then log in as them.
+async fn registered(c: &Ctx<'_>, all: &[Op]) -> Option<(Scenario, String)> {
+    let signup_re = Regex::new(r"(?i)/(register|signup|sign-up|users)/?$").unwrap();
+    let login_re =
+        Regex::new(r"(?i)/(login|signin|sign-in|authenticate|token|session)/?$").unwrap();
+    let mut signups: Vec<&Op> = all
+        .iter()
+        .filter(|o| o.method == "POST" && signup_re.is_match(&o.path) && !o.path.contains("admin"))
+        .collect();
+    signups.sort_by_key(|o| o.path.ends_with("/users"));
+    let login = all
+        .iter()
+        .find(|o| o.method == "POST" && login_re.is_match(&o.path))?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let body = |o: &Op, email: &str| -> Value {
+        let mut m = serde_json::Map::new();
+        let known: Vec<String> = o.req.iter().map(|(n, _)| n.clone()).collect();
+        let names = if known.is_empty() {
+            vec!["email".to_string(), "password".into()]
+        } else {
+            known
+        };
+        for n in names {
+            let v = if is_password(&n) {
+                json!(TEST_PASSWORD)
+            } else if n.to_lowercase().contains("email") || is_identity(&n) && !n.to_lowercase().contains("user") {
+                json!(email)
+            } else if n.to_lowercase().contains("user") {
+                json!(email.split('@').next().unwrap_or("pvuser"))
+            } else if n.to_lowercase().contains("name") {
+                json!("Prodview Tester")
+            } else {
+                continue;
+            };
+            m.insert(n, v);
+        }
+        match &o.req_wrapper {
+            Some(w) => json!({ w.clone(): Value::Object(m) }),
+            None => Value::Object(m),
+        }
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 100_000)
+        .unwrap_or(0);
+    let post = |path: &str, b: Value| {
+        client
+            .post(format!("http://127.0.0.1:{}{path}", c.alb_port))
+            .header("cf-connecting-ip", "10.250.0.1")
+            .json(&b)
+            .send()
+    };
+    for signup in signups {
+        let mut idents = vec![];
+        for i in 0..20 {
+            let email = format!("pv{stamp}x{i}@example.com");
+            match post(&signup.path, body(signup, &email)).await {
+                Ok(r) if r.status().is_success() => idents.push(email),
+                _ => break,
+            }
+        }
+        if idents.is_empty() {
+            continue;
+        }
+        // find where the login response keeps its token
+        let r = post(&login.path, body(login, &idents[0])).await.ok()?;
+        if !r.status().is_success() {
+            continue;
+        }
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        let Some(token) = login.token_path.clone().or_else(|| jwt_path(&v, "")) else {
+            continue;
+        };
+        let mut lb = body(login, "{{ident}}");
+        let mut steps = vec![Step {
+            name: Some("log in".into()),
+            method: "POST".into(),
+            path: login.path.clone(),
+            json: Some(std::mem::take(&mut lb)),
+            form: None,
+            headers: Default::default(),
+            save: BTreeMap::from([("token".to_string(), token.clone())]),
+            expect: None,
+            once: true,
+            mailbox: None,
+        }];
+        steps.extend(authed_reads(all));
+        let n = idents.len();
+        let sc = Scenario {
+            name: "Auto: signed-in user".into(),
+            weight: 2.0,
+            think_ms: 700,
+            vars: BTreeMap::from([("ident".to_string(), "{{pick:idents}}".to_string())]),
+            headers: auth_headers_from_spec(c.doc),
+            steps,
+            lists: BTreeMap::from([("idents".to_string(), idents)]),
+        };
+        let how = format!(
+            "signed up {n} test accounts via POST {}; login = POST {} (returns {token})",
+            signup.path, login.path
+        );
+        if let Some((sc, note)) = probe(c, sc).await {
+            return Some((sc, format!("{how}{note}")));
+        }
+    }
+    None
 }
 
 async fn from_login(

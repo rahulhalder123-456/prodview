@@ -99,6 +99,9 @@ pub struct Database {
     pub fixtures: Vec<String>,
     /// Optional migration command override run inside the first service container.
     pub migrate: Option<String>,
+    /// (user, password) the app hard-codes; the local database accepts it.
+    #[serde(default, skip)]
+    pub app_login: Option<(String, String)>,
 }
 
 /// A user journey the traffic simulator replays: steps run in order, values saved
@@ -667,6 +670,7 @@ fn scan_resources(dir: &Path, service: &str, p: &mut Project) {
                             seed: None,
                             fixtures: vec![],
                             migrate: None,
+                            app_login: None,
                         })
                     }
                     "cache" => push_unique(&mut p.caches, named),

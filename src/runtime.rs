@@ -558,6 +558,24 @@ pub async fn start_datastores(p: &Project, names: &Names, mail_port: u16, hub: &
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
+            if let Some((user, pw)) = &d.app_login {
+                // the app's own hard-coded login, over TCP only; prodview keeps the socket
+                let q = |x: &str| x.replace('\\', "").replace('\'', "''");
+                let sql = if user == "root" {
+                    format!("ALTER USER 'root'@'%' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;", q(pw))
+                } else {
+                    format!(
+                        "CREATE USER IF NOT EXISTS '{u}'@'%' IDENTIFIED BY '{p}'; GRANT ALL ON *.* TO '{u}'@'%'; FLUSH PRIVILEGES;",
+                        u = q(user),
+                        p = q(pw)
+                    )
+                };
+                let _ = mysql_exec(names, &d.name, &port, sql.into_bytes()).await;
+                hub.phase(format!(
+                    "{}: the app's hard-coded MySQL login ({user}) is accepted by the local database",
+                    d.name
+                ));
+            }
             let mut loaded = vec![];
             let mut errors = 0;
             for file in d.seed.iter().chain(d.fixtures.iter()) {
@@ -642,10 +660,7 @@ pub async fn mysql_exec(names: &Names, db: &str, port: &str, sql: Vec<u8>) -> Re
             &names.db(db),
             "mysql",
             "-f",
-            "-h",
-            "127.0.0.1",
-            "-P",
-            port,
+            "--protocol=socket",
             "-uroot",
             "-pprodview",
             db,
@@ -672,10 +687,7 @@ pub async fn mysql_value(container: &str, db: &str, port: &str, query: &str) -> 
         "mysql",
         "-N",
         "-B",
-        "-h",
-        "127.0.0.1",
-        "-P",
-        port,
+        "--protocol=socket",
         "-uroot",
         "-pprodview",
         "-D",

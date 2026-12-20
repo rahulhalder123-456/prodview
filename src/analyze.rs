@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub struct Analysis {
     /// config files that hard-code database credentials (env settings cannot rewire them)
     pub hardcoded_db: Vec<String>,
+    /// (user, password, database) read from a hard-coded config, when all are literal.
+    pub hardcoded_login: Option<(String, String, String)>,
     /// datastores found and why: ("postgres", "DATABASE_URL in .env")
     pub datastores: Vec<(String, String)>,
     /// env keys pointing at real systems outside the simulation, with a short kind
@@ -534,6 +536,22 @@ pub fn analyze(root: &Path, service_dirs: &[PathBuf]) -> Analysis {
                 if !a.hardcoded_db.contains(&rel) {
                     a.hardcoded_db.push(rel);
                 }
+                let field = |keys: &str| {
+                    regex::Regex::new(&format!(
+                        r#"(?i)\b(?:{keys})\b\s*["']?\s*[:=]\s*["']([^"'$]+)["']"#
+                    ))
+                    .ok()
+                    .and_then(|r| r.captures(&text).map(|c| c[1].to_string()))
+                };
+                if a.hardcoded_login.is_none() {
+                    if let (Some(u), Some(pw), Some(db)) = (
+                        field("user|username|db_user"),
+                        field("password|passwd|pwd|db_password"),
+                        field("db|database|dbname|db_name"),
+                    ) {
+                        a.hardcoded_login = Some((u, pw, db));
+                    }
+                }
             }
         }
     }
@@ -581,7 +599,17 @@ pub fn apply(p: &mut Project, a: &Analysis) {
                 seed: None,
                 fixtures: vec![],
                 migrate: None,
+                app_login: a
+                    .hardcoded_login
+                    .as_ref()
+                    .filter(|_| !multi && kind != "mongodb")
+                    .map(|(u, pw, _)| (u.clone(), pw.clone())),
             });
+            if let Some((_, _, db)) = a.hardcoded_login.as_ref().filter(|_| !multi && kind != "mongodb") {
+                if db.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    p.databases.last_mut().unwrap().name = db.clone();
+                }
+            }
         }
     }
     if p.caches.is_empty() && a.datastores.iter().any(|(k, _)| k == "redis") {

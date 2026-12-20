@@ -1,0 +1,11 @@
+id,bar,what it must get right,eval (how it is tested),result
+1,launch-blocking,No data leaks: no internet from containers; real DB hosts refused; live keys blanked,curl to the internet from the app container fails; a remote DATABASE_URL is refused,
+2,launch-blocking,Postgres app works end to end,RealWorld Express: up; fake rows > 0; journeys >= 95%,
+3,launch-blocking,MySQL app works end to end,nodejs-express-sequelize-mysql: up; tables > 0; journeys >= 95%,
+4,launch-blocking,MongoDB app works end to end,express-rest-boilerplate: fake documents > 0; >= 1 journey >= 95%,
+5,launch-blocking,Outside APIs are mocked,a call to api.openai.com from the app container gets the mock's answer; api_down drill makes it fail,
+6,launch-blocking,Traffic + chaos show effects,spike raises rps; db_down drill gives errors; recovers after,
+7,good-enough,Cost + root cause,monthly $ present for lean ap-south-1; RCA names the DB during db_down,
+8,good-enough,Unsupported is flagged,a folder with no backend ends with a clear unsupported message (no crash/hang),
+9,good-enough,prodview check for CI,exit 0 on RealWorld Express; exit 1 when journeys break,
+10,good-enough,Playground (slim),not built: cut unless every other row passes,

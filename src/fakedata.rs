@@ -973,8 +973,9 @@ pub async fn fill_mysql(container: &str, db: &str, port: &str, rows: u32, hub: &
             continue;
         }
         let sql = format!(
-            "WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM seq WHERE g < {max_rows}) \
-             INSERT IGNORE INTO {} ({}) SELECT {} FROM seq; SELECT ROW_COUNT();",
+            "INSERT IGNORE INTO {} ({}) \
+             WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM seq WHERE g < {max_rows}) \
+             SELECT {} FROM seq; SELECT ROW_COUNT();",
             mq(t), names.join(", "), exprs.join(", ")
         );
         // Set cte_max_recursion_depth for tables > 1000 rows isn't needed since max_rows <= 500

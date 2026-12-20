@@ -10,7 +10,7 @@ use crate::runtime::{mysql_exec, mysql_value, psql_value, Names};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
@@ -268,7 +268,7 @@ pub fn start(p: &Project, hub: Hub, alb_port: u16, mail_port: u16, scenarios: Sh
                         &format!("mongo:{}", d.name),
                         "running",
                         None,
-                        json!({"fakedata": {"tables": filled.len(), "rows": total, "collections": counts}}),
+                        json!({"fakedata": {"filled": filled.iter().map(|(c, n)| json!({"table": c, "rows": n})).collect::<Vec<_>>(), "skipped": []}}),
                     );
                 }
                 continue;
@@ -449,6 +449,10 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
         .take(200)
         .collect();
 
+    let chain_re = Regex::new(r#"\.route\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap();
+    let chain_m = Regex::new(r"\.(get|post|put|patch|delete)\s*\(").unwrap();
+    let mounts = express_mounts(&files.iter().map(|e| e.path().to_path_buf()).collect::<Vec<_>>());
+
     // First pass: detect global API prefix.
     for e in &files {
         let Ok(text) = std::fs::read_to_string(e.path()) else {
@@ -504,10 +508,25 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
                         add(&mut routes, &c[1], &combined, true);
                     }
                 } else {
+                    let mount = mounts.get(e.path()).cloned().unwrap_or_default();
+                    let at = |p: &str| normalize_route_path(&format!("{mount}/{p}"));
                     for c in expr_re.captures_iter(body) {
                         let path = &c[2];
                         if path.starts_with('/') {
-                            add(&mut routes, &c[1], path, true);
+                            add(&mut routes, &c[1], &at(path), mount.is_empty());
+                        }
+                    }
+                    // router.route('/x').get(..).post(..)  up to the next .route( or ';'
+                    for c in chain_re.captures_iter(body) {
+                        let start = c.get(0).unwrap().end();
+                        let rest = &body[start..];
+                        let end = [rest.find(".route("), rest.find(';')]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .unwrap_or(rest.len());
+                        for m in chain_m.captures_iter(&rest[..end]) {
+                            add(&mut routes, &m[1], &at(&c[1]), mount.is_empty());
                         }
                     }
                 }
@@ -548,6 +567,65 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
         }
     }
     routes.into_iter().collect()
+}
+
+/// Express sub-router mounts: `x.use('/prefix', var)` where `var = require('./file')`.
+/// Returns each mounted file's full prefix chain (e.g. user.route.js -> /v1/users).
+fn express_mounts(files: &[PathBuf]) -> BTreeMap<PathBuf, String> {
+    let req_re =
+        Regex::new(r#"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"](\.[^'"]+)['"]\s*\)"#)
+            .unwrap();
+    let imp_re = Regex::new(r#"import\s+([A-Za-z_$][\w$]*)\s+from\s+['"](\.[^'"]+)['"]"#).unwrap();
+    let use_re = Regex::new(r#"\.use\(\s*['"](/[^'"]*)['"]\s*,\s*(?:[^,()]+,\s*)*([A-Za-z_$][\w$]*)\s*\)"#)
+        .unwrap();
+    let resolve = |from: &Path, rel: &str| -> Option<PathBuf> {
+        let base = from.parent()?.join(rel);
+        [
+            base.clone(),
+            PathBuf::from(format!("{}.js", base.display())),
+            PathBuf::from(format!("{}.ts", base.display())),
+            base.join("index.js"),
+            base.join("index.ts"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+    };
+    // edges: parent file -> (prefix, child file)
+    let mut edges: Vec<(PathBuf, String, PathBuf)> = vec![];
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let Ok(fc) = f.canonicalize() else { continue };
+        let vars: BTreeMap<String, String> = req_re
+            .captures_iter(&text)
+            .chain(imp_re.captures_iter(&text))
+            .map(|c| (c[1].to_string(), c[2].to_string()))
+            .collect();
+        for c in use_re.captures_iter(&text) {
+            if let Some(child) = vars.get(&c[2]).and_then(|rel| resolve(f, rel)) {
+                edges.push((fc.clone(), c[1].to_string(), child));
+            }
+        }
+    }
+    let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for f in files {
+        let Ok(mut cur) = f.canonicalize() else { continue };
+        let mut chain: Vec<String> = vec![];
+        for _ in 0..8 {
+            match edges.iter().find(|(_, _, c)| *c == cur) {
+                Some((parent, prefix, _)) => {
+                    chain.push(prefix.clone());
+                    cur = parent.clone();
+                }
+                None => break,
+            }
+        }
+        if !chain.is_empty() {
+            chain.reverse();
+            out.insert(f.clone(), normalize_route_path(&chain.join("/")));
+        }
+    }
+    out
 }
 
 fn synthetic_openapi(routes: &[(String, String)]) -> Value {
@@ -735,6 +813,7 @@ async fn discover_api(
         .iter()
         .enumerate()
         .find(|(_, d)| !d.engine.contains("mongo"))
+        .or_else(|| p.databases.iter().enumerate().next())
     {
         let is_mysql = d.engine.contains("mysql");
         let names = Names {

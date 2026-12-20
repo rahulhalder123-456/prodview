@@ -468,6 +468,7 @@ fn plan_ports_avoid_reserved_infra_ports() {
         seed: None,
         fixtures: vec![],
         migrate: None,
+        app_login: None,
     });
     for s in &mut p.services {
         s.replicas = 2;
@@ -1081,4 +1082,19 @@ module.exports = model('RefreshToken', tokenSchema);"#,
     // users are filled before the tokens that reference them
     assert!(js.find("\"users\"").unwrap() < js.find("\"refreshtokens\"").unwrap());
     assert!(js.contains("@prodview.test"));
+}
+
+#[test]
+fn express_sub_router_mounts_and_route_chains_are_resolved() {
+    let d = std::env::temp_dir().join(format!("pv-exp-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("src/config")).unwrap();
+    std::fs::create_dir_all(d.join("src/routes/v1")).unwrap();
+    std::fs::write(d.join("src/config/express.js"), "const routes = require('../routes/v1');\napp.use('/v1', routes);").unwrap();
+    std::fs::write(d.join("src/routes/v1/index.js"), "const userRoutes = require('./user.route');\nrouter.get('/status', ok);\nrouter.use('/users', userRoutes);").unwrap();
+    std::fs::write(d.join("src/routes/v1/user.route.js"), "router\n  .route('/')\n  /** list */\n  .get(c.list)\n  .post(c.create);\nrouter.route('/:userId').get(c.get).delete(c.remove);").unwrap();
+    let r = crate::discover::scan_source_routes(&d);
+    let _ = std::fs::remove_dir_all(&d);
+    for want in [("get", "/v1/users"), ("post", "/v1/users"), ("get", "/v1/users/{userId}"), ("delete", "/v1/users/{userId}"), ("get", "/v1/status")] {
+        assert!(r.contains(&(want.0.to_string(), want.1.to_string())), "{want:?} missing in {r:?}");
+    }
 }

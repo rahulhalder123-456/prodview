@@ -403,7 +403,7 @@ function apiCard() {
     ${a.login ? `<div class="${a.login.inferred ? 's2' : 'muted'}">${a.login.inferred ? 'Login inferred: ' : 'Login: '}${esc(a.login.how)}</div>` : (a.note ? `<div class="muted">${esc(a.note)}</div>` : '')}</div>`;
 }
 function fakeCard() {
-  const db = S.nodes.find(n => n.kind === 'rds' && n.detail?.fakedata); if (!db) return '';
+  const db = S.nodes.find(n => (n.kind === 'rds' || n.id.startsWith('mongo:')) && n.detail?.fakedata); if (!db) return '';
   const f = db.detail.fakedata, rows = f.filled.reduce((a, x) => a + x.rows, 0);
   return `<div class="card"><b>Fake data</b> <span class="muted">${f.filled.length} table(s) filled, ${rows} rows</span>
     ${f.skipped.length ? `<table><tbody>${f.skipped.map(x => `<tr><td>${esc(x.table)}</td><td class="muted">${esc(x.why)}</td></tr>`).join('')}</tbody></table>` : ''}</div>`;
