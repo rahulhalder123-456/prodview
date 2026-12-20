@@ -886,6 +886,57 @@ pub fn service_env(
     if let Some(f) = &s.env_file {
         env.extend(crate::runtime::read_env_file(&s.path.join(f)));
     }
+    // outside systems stay present but never real: APIs → the local mock, datastores the
+    // simulation does not own → the local one of the same kind (wired values come later)
+    let url_re = regex::Regex::new(r"(?i)^([a-z0-9+]+://)(?:([^@/]*)@)?([^/?]+)(.*)$").unwrap();
+    for v in env.values_mut() {
+        if let Some(kind) = crate::analyze::classify("", v) {
+            if matches!(
+                kind,
+                "postgres" | "mysql" | "mongodb" | "redis" | "rabbitmq"
+            ) {
+                let hosts = crate::safety::hosts_of(v);
+                if hosts.iter().any(|h| !crate::safety::is_local_host(h)) {
+                    let port = match kind {
+                        "mysql" => 3306,
+                        "mongodb" => 27017,
+                        "redis" => 6379,
+                        "rabbitmq" => 5672,
+                        _ => 5432,
+                    };
+                    if let Some(c) = url_re.captures(v) {
+                        let auth = c
+                            .get(2)
+                            .map(|a| format!("{}@", a.as_str()))
+                            .unwrap_or_default();
+                        *v = format!("{}{}127.0.0.1:{}{}", &c[1], auth, port, &c[4]);
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(r) = crate::mock::rewrite_http(v) {
+            *v = r;
+        }
+    }
+    // email settings left empty in the example (EMAIL_HOST=, SMTP_PORT=) go to the mailbox
+    let mail_re = regex::Regex::new(
+        r"^(EMAIL|SMTP|MAIL|MAILER)_(HOST|SERVER|PORT|USER|USERNAME|PASSWORD|PASS|FROM)$",
+    )
+    .unwrap();
+    for (k, v) in env.iter_mut() {
+        if !v.is_empty() {
+            continue;
+        }
+        if let Some(c) = mail_re.captures(&k.to_uppercase()) {
+            *v = match &c[2] {
+                "HOST" | "SERVER" => "127.0.0.1".into(),
+                "PORT" => crate::runtime::SMTP_PORT.to_string(),
+                "FROM" => "noreply@prodview.test".into(),
+                _ => "prodview".into(),
+            };
+        }
+    }
     let port = aws
         .endpoint
         .rsplit(':')

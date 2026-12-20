@@ -46,6 +46,8 @@ pub struct Drill {
     pub seconds: Option<u64>,
     pub ms: Option<u64>,
     pub percent: Option<f64>,
+    /// outside API host for api_slow / api_down ("*" or absent = every API)
+    pub api: Option<String>,
 }
 
 async fn docker(args: &[&str]) -> bool {
@@ -304,6 +306,36 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
                 record(&hub, format!("rolling deploy of {s2} finished"));
             });
             format!("rolling deploy of {svc}")
+        }
+        "api_slow" | "api_down" => {
+            let api = d
+                .api
+                .clone()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "*".into());
+            let (ms, pct) = if d.action == "api_slow" {
+                (d.ms.unwrap_or(3000).min(60_000), 0.0)
+            } else {
+                (0, d.percent.unwrap_or(100.0).clamp(0.0, 100.0))
+            };
+            crate::mock::set_faults(&slug(&p.name), &api, ms, pct, secs);
+            let label = if api == "*" {
+                "every outside API".to_string()
+            } else {
+                api.clone()
+            };
+            let msg = if ms > 0 {
+                format!("{label} answers {ms} ms slower for {secs}s")
+            } else {
+                format!("{label} fails {pct}% of calls for {secs}s")
+            };
+            let m2 = msg.clone();
+            tokio::spawn(async move {
+                record(&hub, m2);
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                record(&hub, format!("{label} back to normal"));
+            });
+            msg
         }
         other => return Err(format!("unknown action {other}")),
     };

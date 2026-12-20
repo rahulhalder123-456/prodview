@@ -178,6 +178,7 @@ pub async fn start_emulator(
     aws_port: u16,
     mail_port: u16,
     allow_egress: bool,
+    mock_hosts: &[String],
     hub: &Hub,
 ) -> Result<PathBuf> {
     if !image_exists(EMULATOR_IMAGE).await {
@@ -248,6 +249,11 @@ pub async fn start_emulator(
             args.push(format!("127.0.0.1:{hp}:{cp}"));
         }
     } else {
+        // outside-API hosts resolve to the local mock for every container in this network
+        for h in mock_hosts {
+            args.push("--add-host".into());
+            args.push(format!("{h}:127.0.0.1"));
+        }
         docker(&[
             "network",
             "create",
@@ -358,6 +364,10 @@ pub fn write_bundle(aws_dir: &Path, project: &str) -> Result<()> {
         pem.push('\n');
         pem.push_str(&mail);
     }
+    if let Some(mock) = crate::mock::cert_pem(project) {
+        pem.push('\n');
+        pem.push_str(&mock);
+    }
     std::fs::write(aws_dir.join("bundle.pem"), pem)?;
     Ok(())
 }
@@ -395,6 +405,8 @@ pub async fn start_datastores(p: &Project, names: &Names, mail_port: u16, hub: &
             e3 = format!("MYSQL_TCP_PORT={port}");
             args.extend(["-e", &e1, "-e", &e2, "-e", &e3, image]);
         } else {
+            // trust auth inside the isolated network: an app's own (hard-coded) password works
+            args.extend(["-e", "POSTGRES_HOST_AUTH_METHOD=trust"]);
             e1 = "POSTGRES_USER=prodview".to_string();
             e2 = "POSTGRES_PASSWORD=prodview".to_string();
             e3 = format!("POSTGRES_DB={}", d.name);
@@ -589,7 +601,7 @@ pub async fn start_datastores(p: &Project, names: &Names, mail_port: u16, hub: &
             names,
             &d.name,
             &port,
-            b"CREATE EXTENSION IF NOT EXISTS pg_stat_statements;".to_vec(),
+            b"CREATE EXTENSION IF NOT EXISTS pg_stat_statements;\nDO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN CREATE ROLE postgres SUPERUSER LOGIN; END IF; END $$;".to_vec(),
         )
         .await;
         let mut loaded = vec![];
@@ -913,6 +925,11 @@ fn go_version(dir: &Path) -> String {
         .unwrap_or_else(|| "1.23".into())
 }
 
+#[cfg(test)]
+pub fn node_default_start_for_tests(dir: &Path) -> (String, String) {
+    node_default_start(dir)
+}
+
 fn node_default_start(dir: &Path) -> (String, String) {
     let pkg: serde_json::Value = std::fs::read_to_string(dir.join("package.json"))
         .ok()
@@ -940,7 +957,25 @@ fn node_default_start(dir: &Path) -> (String, String) {
     let prisma_step = prisma_schema
         .map(|rel| format!("RUN npx prisma generate --schema {rel} || true"))
         .unwrap_or_default();
-    let cmd = if !start_prod.is_empty()
+    // pm2 daemonizes and exits, which ends a container: run it in the foreground instead
+    let foreground = |script: &str| -> String {
+        // `cross-env A=b cmd` is a Windows helper (often a devDependency); sh does `A=b cmd`
+        let script = regex::Regex::new(r"(^|&&\s*|;\s*)cross-env\s+")
+            .unwrap()
+            .replace_all(script, "$1")
+            .to_string();
+        script
+            .replace("pm2 start", "npx pm2-runtime start")
+            .replace(" --no-daemon", "")
+            .replace(" -d ", " ")
+    };
+    let cmd = if start.contains("pm2 start") || start_prod.contains("pm2 start") {
+        foreground(if start_prod.contains("pm2 start") {
+            start_prod
+        } else {
+            start
+        })
+    } else if !start_prod.is_empty()
         && !start_prod.contains("nodemon")
         && !start_prod.contains("watch")
     {
@@ -1094,13 +1129,47 @@ pub async fn build_service(s: &Service, names: &Names, hub: &Hub) -> Result<Stri
             let mut child = Command::new("docker")
                 .args(["build", "-t", &tag, "-f"])
                 .arg(s.path.join(df))
-                .arg(&s.path)
+                .arg(s.context.as_ref().unwrap_or(&s.path))
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
             stream_child(&mut child, hub, &s.name).await
         }
         None => build_with_stdin(&tag, &s.path, &generated_dockerfile(s)?, hub, &s.name).await,
+    };
+    // the project's own Dockerfile failed (old base image, missing build files …):
+    // retry once with an image generated from the detected language, and say so
+    let result = match result {
+        Err(e)
+            if !s.generated_dockerfile
+                && s.dockerfile.is_some()
+                && crate::project::detect_source_lang(&s.path).is_some() =>
+        {
+            let first: String = e
+                .to_string()
+                .lines()
+                .rev()
+                .find(|l| l.contains("ERROR") || l.contains("error"))
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
+            hub.phase(format!(
+                "{}: its Dockerfile failed ({first}); retrying with a generated image",
+                s.name
+            ));
+            let mut g = s.clone();
+            g.lang = crate::project::detect_source_lang(&s.path);
+            g.dockerfile = None;
+            g.generated_dockerfile = true;
+            let retry =
+                build_with_stdin(&tag, &g.path, &generated_dockerfile(&g)?, hub, &s.name).await;
+            if retry.is_ok() {
+                hub.update(&id, "built", None, serde_json::json!({"image": tag, "note": "project Dockerfile failed; generated image used"}));
+            }
+            retry
+        }
+        other => other,
     };
     if let Err(e) = result {
         hub.update(

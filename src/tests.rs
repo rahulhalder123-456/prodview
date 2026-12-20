@@ -68,10 +68,13 @@ fn zero_config_node_project_with_split_db_and_migrate_script() {
         s.env.get("SMTP_HOST").map(String::as_str),
         Some("127.0.0.1")
     );
-    assert_eq!(
-        s.env.get("OPENAI_BASE_URL").map(String::as_str),
-        Some(""),
-        "external API blanked"
+    // external API: not blanked (apps that validate config keep working) but mocked
+    assert!(!s.env.contains_key("OPENAI_BASE_URL"));
+    let env = crate::provision::service_env(&p, 0, &crate::aws::Aws::for_tests(), &BTreeMap::new());
+    assert!(
+        env["OPENAI_BASE_URL"].contains("/__ext/api.openai.com/v1"),
+        "mocked: {}",
+        env["OPENAI_BASE_URL"]
     );
     assert!(
         p.databases.iter().any(|d| d.engine == "postgres"),
@@ -117,7 +120,10 @@ fn split_db_settings_are_rewired_to_the_simulation() {
     let aws = crate::aws::Aws::for_tests();
     let env = crate::provision::service_env(&p, 0, &aws, &BTreeMap::new());
     assert_eq!(env["DB_HOST"], "127.0.0.1");
-    assert_eq!(env["DB_PORT"], crate::plan::db_port(0).to_string());
+    assert_eq!(
+        env["DB_PORT"],
+        crate::plan::db_port_for("postgres", 0).to_string()
+    );
     assert_eq!(env["DB_PSWD"], "prodview");
     assert_eq!(env["DB_NAME"], p.databases[0].name);
 }
@@ -466,7 +472,12 @@ fn plan_ports_avoid_reserved_infra_ports() {
     for s in &mut p.services {
         s.replicas = 2;
     }
-    let mut used = std::collections::BTreeSet::from([9297u16, 18025, 1025, 15432]);
+    let mut used = std::collections::BTreeSet::from([
+        9297u16,
+        18025,
+        1025,
+        crate::plan::db_port_for("postgres", 0),
+    ]);
     for i in 0..p.services.len() {
         for r in 0..2 {
             let port = crate::plan::service_port(&p, i, r);
@@ -500,7 +511,10 @@ fn split_db_hostname_and_server_are_rewired_without_db_host() {
     let env = crate::provision::service_env(&p, 0, &aws, &BTreeMap::new());
     assert_eq!(env["DB_HOSTNAME"], "127.0.0.1");
     assert_eq!(env["DB_PASSWORD"], "prodview");
-    assert_eq!(env["DB_PORT"], crate::plan::db_port(0).to_string());
+    assert_eq!(
+        env["DB_PORT"],
+        crate::plan::db_port_for("postgres", 0).to_string()
+    );
     assert_eq!(
         env.get("HMAC_KEY").map(|s| s.len()),
         Some(64),
@@ -831,4 +845,240 @@ fn node_engines_native_deps_and_rust_version_are_honored() {
     );
     let rdf = crate::runtime::generated_dockerfile_for_tests(&load(&rs).services[0]).unwrap();
     assert!(rdf.contains("FROM rust:1.75-slim"), "{rdf}");
+}
+
+#[test]
+fn workspace_root_is_not_the_app_its_deployable_member_is() {
+    // benavlabs/FastAPI-boilerplate: root pyproject only declares a uv workspace;
+    // the app (Dockerfile, alembic, asyncpg) lives in backend/
+    let dir = fixture(
+        "uvws",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"ws\"\n[tool.uv.workspace]\nmembers = [\"backend\", \"cli\"]\n",
+            ),
+            ("backend/Dockerfile", "FROM python:3.12\nEXPOSE 8000\n"),
+            (
+                "backend/pyproject.toml",
+                "[project]\ndependencies = [\"fastapi\", \"asyncpg\", \"sqlalchemy\", \"redis\"]\n",
+            ),
+            ("backend/alembic.ini", "[alembic]\n"),
+            ("cli/pyproject.toml", "[project]\nname = \"cli\"\n"),
+        ],
+    );
+    let p = load(&dir);
+    assert_eq!(p.services.len(), 1, "only the deployable member");
+    assert!(p.services[0].path.ends_with("backend"));
+    assert!(p.databases.iter().any(|d| d.engine == "postgres"));
+    assert!(!p.caches.is_empty(), "redis found in the member");
+    assert_eq!(p.analysis.migrations.as_deref(), Some("alembic"));
+    // npm workspaces with globs
+    let dir = fixture(
+        "npmws",
+        &[
+            (
+                "package.json",
+                r#"{"private":true,"workspaces":["apps/*"]}"#,
+            ),
+            ("apps/api/Dockerfile", "FROM node:22\n"),
+            (
+                "apps/api/package.json",
+                r#"{"dependencies":{"express":"4","pg":"8"}}"#,
+            ),
+            (
+                "apps/web/package.json",
+                r#"{"dependencies":{"react":"18"}}"#,
+            ),
+        ],
+    );
+    let p = load(&dir);
+    assert_eq!(p.services.len(), 1);
+    assert!(p.services[0].path.ends_with("api"));
+}
+
+#[test]
+fn workspace_member_dockerfile_builds_from_the_root() {
+    // FastAPI-boilerplate: backend/Dockerfile does `COPY uv.lock`, and uv.lock is at the root
+    let dir = fixture(
+        "wsctx",
+        &[
+            (
+                "pyproject.toml",
+                "[tool.uv.workspace]\nmembers = [\"backend\"]\n",
+            ),
+            ("uv.lock", "version = 1\n"),
+            (
+                "backend/Dockerfile",
+                "FROM python:3.12\nCOPY uv.lock pyproject.toml ./\nCOPY backend ./backend\n",
+            ),
+            (
+                "backend/pyproject.toml",
+                "[project]\ndependencies = [\"fastapi\"]\n",
+            ),
+            (
+                "backend/main.py",
+                "from fastapi import FastAPI\napp = FastAPI()\n",
+            ),
+        ],
+    );
+    let p = load(&dir);
+    let s = &p.services[0];
+    assert_eq!(s.dockerfile.as_deref(), Some("Dockerfile"));
+    assert_eq!(s.context.as_deref(), Some(p.root.as_path()));
+}
+
+#[test]
+fn hard_coded_database_config_is_reported() {
+    // bezkoder/nodejs-express-sequelize-mysql: app/config/db.config.js with HOST "localhost", PASSWORD "123456"
+    let dir = fixture("hardcoded", &[
+        ("package.json", r#"{"dependencies":{"express":"4","mysql2":"3","sequelize":"6"}}"#),
+        ("app/config/db.config.js", "module.exports = { HOST: \"localhost\", USER: \"root\", PASSWORD: \"123456\", DB: \"testdb\" };\n"),
+        ("server.js", "require('./app/models');\n"),
+    ]);
+    assert_eq!(
+        load(&dir).analysis.hardcoded_db,
+        vec!["app/config/db.config.js".to_string()]
+    );
+    // reading the environment is fine
+    let dir = fixture("envconfig", &[
+        ("package.json", r#"{"dependencies":{"pg":"8"}}"#),
+        ("src/db.config.js", "module.exports = { host: process.env.DB_HOST || 'localhost', password: process.env.DB_PASS || 'x' };\n"),
+    ]);
+    assert!(load(&dir).analysis.hardcoded_db.is_empty());
+    assert_eq!(crate::plan::db_port_for("mysql", 0), 3306);
+    assert_eq!(crate::plan::db_port_for("postgres", 0), 5432);
+}
+
+#[test]
+fn pm2_start_runs_in_the_foreground_in_a_container() {
+    // danielfsousa/express-rest-boilerplate: "start": "cross-env NODE_ENV=production pm2 start ./src/index.js"
+    let dir = fixture(
+        "pm2",
+        &[
+            (
+                "package.json",
+                r#"{"scripts":{"start":"cross-env NODE_ENV=production pm2 start ./src/index.js"},"dependencies":{"express":"4","pm2":"5"}}"#,
+            ),
+            (
+                "src/index.js",
+                "require('express')().listen(process.env.PORT);\n",
+            ),
+        ],
+    );
+    let (cmd, _) = crate::runtime::node_default_start_for_tests(&dir);
+    assert_eq!(
+        cmd,
+        "NODE_ENV=production npx pm2-runtime start ./src/index.js"
+    );
+}
+
+#[test]
+fn env_example_is_used_when_there_is_no_env_file() {
+    let dir = fixture("envex", &[
+        ("package.json", r#"{"dependencies":{"express":"4","mongoose":"8"}}"#),
+        (".env.example", "MONGO_URI=mongodb://mongodb:27017/app\nJWT_SECRET=bA2xcjpf8y5aSUFsNB2qN5yymUBSs6es3qHoFpGkec75RCeBb8cpKauGefw5qy4\nSENTRY_DSN=https://abc@o1.ingest.sentry.io/1\n"),
+    ]);
+    let p = load(&dir);
+    assert_eq!(p.services[0].env_file.as_deref(), Some(".env.example"));
+    let aws = crate::aws::Aws::for_tests();
+    let env = crate::provision::service_env(&p, 0, &aws, &BTreeMap::new());
+    assert!(
+        env["MONGO_URI"].contains("127.0.0.1") || env["MONGO_URI"].contains("localhost"),
+        "rewired: {}",
+        env["MONGO_URI"]
+    );
+    assert!(
+        env["SENTRY_DSN"].contains("/__ext/o1.ingest.sentry.io"),
+        "external mocked, credentials dropped: {}",
+        env["SENTRY_DSN"]
+    );
+    assert!(
+        !env["SENTRY_DSN"].contains("abc@"),
+        "userinfo in a URL never reaches the mock"
+    );
+    assert!(!env["JWT_SECRET"].is_empty(), "plain settings kept");
+}
+
+#[test]
+fn outside_apis_are_rewritten_to_the_mock_and_datastores_to_local() {
+    let r = crate::mock::rewrite_http("https://api.openai.com/v1").unwrap();
+    assert_eq!(
+        r,
+        format!(
+            "http://127.0.0.1:{}/__ext/api.openai.com/v1",
+            crate::mock::MOCK_PORT
+        )
+    );
+    assert_eq!(
+        crate::mock::rewrite_http("http://127.0.0.1:9000/x"),
+        None,
+        "local stays"
+    );
+    assert!(
+        crate::mock::rewrite_http("tanaya=https://partner.example.org/cb,rf=https://rf.io/cb")
+            .unwrap()
+            .contains("/__ext/rf.io/cb")
+    );
+    // a datastore URL the simulation does not own points at the local one; never blanked
+    let dir = fixture("mockenv", &[
+        ("package.json", r#"{"dependencies":{"express":"4","mongoose":"8"}}"#),
+        (".env.example", "MONGO_URI=mongodb://mongodb:27017/app\nMONGO_URI_TESTS=mongodb://mongodb:27017/test\nPAYMENT_API=https://api.partner.com/v2\n"),
+    ]);
+    let p = load(&dir);
+    let env = crate::provision::service_env(&p, 0, &crate::aws::Aws::for_tests(), &BTreeMap::new());
+    assert!(
+        env["MONGO_URI_TESTS"].starts_with("mongodb://127.0.0.1:27017/test"),
+        "{}",
+        env["MONGO_URI_TESTS"]
+    );
+    assert!(
+        env["PAYMENT_API"].contains("/__ext/api.partner.com/v2"),
+        "{}",
+        env["PAYMENT_API"]
+    );
+    let hosts = crate::mock::mock_hosts(&[BTreeMap::from([(
+        "X".to_string(),
+        "https://api.partner.com/v2".to_string(),
+    )])]);
+    assert!(
+        hosts.contains(&"api.partner.com".to_string())
+            && hosts.contains(&"api.stripe.com".to_string())
+    );
+}
+
+#[test]
+fn mongoose_schemas_become_fake_documents() {
+    let dir = std::env::temp_dir().join(format!("pv-mongo-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src/models")).unwrap();
+    std::fs::write(
+        dir.join("src/models/user.model.js"),
+        r#"const mongoose = require('mongoose');
+const userSchema = new mongoose.Schema({
+  email: { type: String, match: /^\S+@\S+\.\S+$/, required: true, unique: true },
+  name: { type: String, maxlength: 128 },
+  role: { type: String, enum: ['user', 'admin'], default: 'user' },
+  age: Number,
+}, { timestamps: true });
+module.exports = mongoose.model('User', userSchema);"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/models/token.model.js"),
+        r#"const { Schema, model } = require('mongoose');
+const tokenSchema = new Schema({ token: String, userId: { type: Schema.Types.ObjectId, ref: 'User' }, expires: Date });
+module.exports = model('RefreshToken', tokenSchema);"#,
+    )
+    .unwrap();
+    let models = crate::mongoschema::models(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(models.len(), 2, "{models:?}");
+    let user = models.iter().find(|m| m.name == "User").unwrap();
+    assert_eq!(user.collection, "users");
+    assert!(user.fields.iter().any(|(k, v)| k == "role"
+        && *v == crate::mongoschema::Kind::Enum(vec!["user".into(), "admin".into()])));
+    let js = crate::mongoschema::script(&models, 10);
+    // users are filled before the tokens that reference them
+    assert!(js.find("\"users\"").unwrap() < js.find("\"refreshtokens\"").unwrap());
+    assert!(js.contains("@prodview.test"));
 }

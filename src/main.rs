@@ -18,6 +18,8 @@ mod fakedata;
 mod flows;
 mod hub;
 mod learn;
+mod mock;
+mod mongoschema;
 mod plan;
 mod project;
 mod provision;
@@ -804,7 +806,23 @@ async fn bring_up(
 ) -> Result<()> {
     runtime::check_docker().await?;
     hub.phase("starting the AWS Emulator");
-    let aws_dir = runtime::start_emulator(p, names, aws_port, mail_port, allow_egress, hub).await?;
+    // hosts the services would call: env URLs + well-known SDK hosts → the local mock
+    let raw_envs: Vec<std::collections::BTreeMap<String, String>> = p
+        .services
+        .iter()
+        .map(|s| {
+            let mut e = s
+                .env_file
+                .as_ref()
+                .map(|f| runtime::read_env_file(&s.path.join(f)))
+                .unwrap_or_default();
+            e.extend(s.env.clone());
+            e
+        })
+        .collect();
+    let hosts = mock::mock_hosts(&raw_envs);
+    let aws_dir =
+        runtime::start_emulator(p, names, aws_port, mail_port, allow_egress, &hosts, hub).await?;
     let aws = aws::Aws::from_emulator_dir(&aws_dir, aws_port, &p.region)?;
     for _ in 0..40 {
         if aws.healthy().await {
@@ -816,6 +834,7 @@ async fn bring_up(
     let ids = provision::provision(&aws, hub, p).await?;
     hub.phase("starting databases and caches");
     runtime::start_datastores(p, names, mail_port, hub).await?;
+    mock::start(names, &hosts, hub).await?;
     runtime::write_bundle(&aws_dir, &names.project)?;
     for (i, s) in p.services.iter().enumerate() {
         let image = if no_build && s.image.is_none() {
@@ -836,6 +855,17 @@ async fn bring_up(
             }
         };
         let mut env = provision::service_env(p, i, &aws, &ids);
+        if !allow_egress {
+            // every TLS client trusts the simulation's CAs (emulator, mailbox, mock API)
+            for k in [
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "NODE_EXTRA_CA_CERTS",
+            ] {
+                env.insert(k.into(), "/prodview-aws/bundle.pem".into());
+            }
+        }
         // safety guard: never let the simulation reach a real database or use live keys
         let verdict = safety::check(
             &mut env,

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Analysis {
+    /// config files that hard-code database credentials (env settings cannot rewire them)
+    pub hardcoded_db: Vec<String>,
     /// datastores found and why: ("postgres", "DATABASE_URL in .env")
     pub datastores: Vec<(String, String)>,
     /// env keys pointing at real systems outside the simulation, with a short kind
@@ -158,9 +160,21 @@ pub fn analyze(root: &Path, service_dirs: &[PathBuf]) -> Analysis {
                     a.datastores
                         .push((kind.to_string(), format!("{k} in {name}")));
                 }
+                // files the simulation can load: .env (+ local/development), or the shipped
+                // example when there is no .env (it is then used as the env file)
+                let example = [
+                    ".env.example",
+                    ".env.sample",
+                    ".env.template",
+                    ".env.dist",
+                    "example.env",
+                ]
+                .iter()
+                .any(|x| name.ends_with(x));
                 let loaded = name.ends_with(".env")
                     || name.ends_with(".env.local")
-                    || name.ends_with(".env.development");
+                    || name.ends_with(".env.development")
+                    || (example && !f.parent().map(|d| d.join(".env").exists()).unwrap_or(false));
                 if loaded && !is_local(&v) && seen_keys.insert(k.clone()) {
                     a.external.push((k.clone(), kind.to_string()));
                 }
@@ -474,6 +488,55 @@ pub fn analyze(root: &Path, service_dirs: &[PathBuf]) -> Analysis {
                 .push((d.clone(), "driver in dependencies".into()));
         }
     }
+    // database settings written into code, not read from the environment
+    let name_re = regex::Regex::new(r"(?i)(db|database|knexfile|ormconfig|sequelize|datasource|settings|config)[^/\\]*\.(js|ts|json|py|ya?ml)$").unwrap();
+    let pw_re =
+        regex::Regex::new(r#"(?i)\b(password|passwd|pwd)\b\s*["']?\s*[:=]\s*["'][^"'$]{1,}["']"#)
+            .unwrap();
+    for dir in &dirs {
+        for e in walkdir::WalkDir::new(dir)
+            .max_depth(4)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let p = e.path();
+            if p.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some(
+                        "node_modules"
+                            | ".venv"
+                            | "venv"
+                            | ".git"
+                            | "target"
+                            | "dist"
+                            | "tests"
+                            | "test"
+                    )
+                )
+            }) {
+                continue;
+            }
+            if !e.file_type().is_file() || !name_re.is_match(&p.to_string_lossy()) {
+                continue;
+            }
+            let text = read(p);
+            let local = text.contains("localhost") || text.contains("127.0.0.1");
+            let reads_env = text.contains("process.env")
+                || text.contains("os.environ")
+                || text.contains("getenv")
+                || text.contains("env(");
+            if local && !reads_env && pw_re.is_match(&text) {
+                let rel = p
+                    .strip_prefix(root)
+                    .map(|r| r.display().to_string().replace('\\', "/"))
+                    .unwrap_or_default();
+                if !a.hardcoded_db.contains(&rel) {
+                    a.hardcoded_db.push(rel);
+                }
+            }
+        }
+    }
     a
 }
 
@@ -546,8 +609,20 @@ pub fn apply(p: &mut Project, a: &Analysis) {
         .chain(p.caches.iter().filter_map(|c| c.env.clone()))
         .collect();
     for s in &mut p.services {
-        if s.env_file.is_none() && s.path.join(".env").exists() {
-            s.env_file = Some(".env".into());
+        if s.env_file.is_none() {
+            // no .env: use the example the project ships, as `cp .env.example .env` would
+            // (external systems in it are still isolated and the safety guard still applies)
+            s.env_file = [
+                ".env",
+                ".env.example",
+                ".env.sample",
+                ".env.template",
+                ".env.dist",
+                "example.env",
+            ]
+            .iter()
+            .find(|f| s.path.join(f).exists())
+            .map(|f| f.to_string());
         }
         for (k, kind) in &a.external {
             if wired.contains(k) || s.env.contains_key(k) {
@@ -576,8 +651,23 @@ pub fn apply(p: &mut Project, a: &Analysis) {
                     }
                 }
                 p_mail = true;
-            } else {
-                s.env.insert(k.clone(), String::new());
+            }
+            // other externals are rewritten to the local mock API or datastore when the
+            // environment is built (provision::service_env): present, but never real
+        }
+    }
+    // an app with email settings (even empty ones) gets the mailbox
+    for s in &p.services {
+        if let Some(f) = &s.env_file {
+            if crate::runtime::read_env_file(&s.path.join(f))
+                .keys()
+                .any(|k| {
+                    let k = k.to_uppercase();
+                    (k.starts_with("EMAIL_") || k.starts_with("SMTP_") || k.starts_with("MAIL_"))
+                        && (k.ends_with("_HOST") || k.ends_with("_SERVER"))
+                })
+            {
+                p_mail = true;
             }
         }
     }
@@ -630,6 +720,9 @@ pub fn report(p: &Project, a: &Analysis) -> String {
         (None, None) => "none found (schema comes from the app at start-up, or a seed file)".into(),
     };
     o += &format!("  migrations   {mig}\n");
+    for f in &a.hardcoded_db {
+        o += &format!("    warning    {f} hard-codes database credentials: environment settings cannot redirect it. Postgres accepts any password and listens on 5432; for MySQL set the app's user/password to root/prodview (port 3306) or read them from env.\n");
+    }
     if !a.env_files.is_empty() {
         o += &format!("  env files    {}\n", a.env_files.join(", "));
     }
@@ -638,7 +731,13 @@ pub fn report(p: &Project, a: &Analysis) -> String {
         ext.entry(kind.clone()).or_default().push(k.clone());
     }
     for (kind, keys) in ext {
-        let fate = if kind == "smtp" {
+        let fate = if kind != "smtp" {
+            if kind == "http" {
+                "→ answered by the local mock API (nothing real is contacted)"
+            } else {
+                "→ pointed at the local simulated datastore"
+            }
+        } else if kind == "smtp" {
             "→ simulated mailbox (no real email is sent)"
         } else {
             "→ isolated (blanked in the simulation)"

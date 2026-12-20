@@ -289,16 +289,33 @@ pub fn db_port(i: usize) -> u16 {
     15432 + i as u16
 }
 
+/// Datastores listen inside the isolated network only, so the first one of each kind
+/// can use its standard port: apps that hard-code `localhost:5432` (or 3306, 27017,
+/// 6379) reach the simulated one. Further ones get offset ports.
 pub fn db_port_for(engine: &str, i: usize) -> u16 {
     if engine.contains("mongo") {
-        17017 + i as u16
+        if i == 0 {
+            27017
+        } else {
+            17017 + i as u16
+        }
     } else if engine.contains("mysql") {
-        13306 + i as u16
+        if i == 0 {
+            3306
+        } else {
+            13306 + i as u16
+        }
+    } else if i == 0 {
+        5432
     } else {
         15432 + i as u16
     }
 }
 
 pub fn cache_port(i: usize) -> u16 {
-    16379 + i as u16
+    if i == 0 {
+        6379
+    } else {
+        16379 + i as u16
+    }
 }

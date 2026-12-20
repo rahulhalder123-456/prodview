@@ -38,6 +38,10 @@ pub struct Service {
     pub lang: Option<Lang>,
     /// Dockerfile relative to `path`; generated per language when absent.
     pub dockerfile: Option<String>,
+    /// Docker build context when it is not the service folder (workspace members whose
+    /// Dockerfile COPYs files from the workspace root, e.g. a root uv.lock).
+    #[serde(default)]
+    pub context: Option<PathBuf>,
     /// A prebuilt image to run instead of building.
     pub image: Option<String>,
     /// Port the process listens on inside the simulated VPC (also passed as PORT).
@@ -382,8 +386,21 @@ pub fn load(root: &Path) -> Result<Project> {
             s.lang = detect_lang(&s.path);
         }
         if s.dockerfile.is_none() && !s.generated_dockerfile && s.path.join("Dockerfile").exists() {
+            let rel_from_root = s
+                .path
+                .strip_prefix(&root)
+                .ok()
+                .map(|r| r.join("Dockerfile").to_string_lossy().replace('\\', "/"));
+            let root_builds = s.path != root
+                && rel_from_root
+                    .as_deref()
+                    .is_some_and(|rel| broken_dockerfile_reason(&root, rel).is_none());
             if let Some(reason) = broken_dockerfile_reason(&s.path, "Dockerfile") {
-                if detect_source_lang(&s.path).is_some() {
+                if root_builds {
+                    // workspace member: its Dockerfile is meant to be built from the root
+                    s.dockerfile = Some("Dockerfile".into());
+                    s.context = Some(root.clone());
+                } else if detect_source_lang(&s.path).is_some() {
                     s.dockerfile_warning = Some(format!(
                         "Dockerfile skipped ({reason}); using generated image"
                     ));
@@ -558,6 +575,7 @@ fn load_encore(root: &Path) -> Result<Project> {
             path: dir,
             lang,
             dockerfile: None,
+            context: None,
             image: None,
             port: None,
             health: health_default(),
@@ -703,6 +721,29 @@ fn autodetect(root: &Path) -> Result<Vec<Service>> {
     if found.is_empty() && root.join("index.html").exists() {
         found.push(root.to_path_buf());
     }
+    // a root that only declares a workspace (uv/Poetry members, npm/yarn/pnpm workspaces,
+    // Cargo [workspace]) is not the app: its members are. Deployable members (with a
+    // Dockerfile) win; otherwise every member is a candidate.
+    if found.iter().any(|d| d == root) && !root.join("Dockerfile").exists() {
+        let members = workspace_members(root);
+        if !members.is_empty() {
+            let deployable: Vec<PathBuf> = members
+                .iter()
+                .filter(|m| m.join("Dockerfile").exists())
+                .cloned()
+                .collect();
+            found.retain(|d| d != root);
+            for m in if deployable.is_empty() {
+                members
+            } else {
+                deployable
+            } {
+                if !found.contains(&m) {
+                    found.push(m);
+                }
+            }
+        }
+    }
     let multi = found.len() > 1;
     Ok(found
         .into_iter()
@@ -725,6 +766,7 @@ fn autodetect(root: &Path) -> Result<Vec<Service>> {
                 path: dir,
                 lang: None,
                 dockerfile: None,
+                context: None,
                 image: None,
                 port: None,
                 health: health_default(),
@@ -951,4 +993,76 @@ pub fn detect_port(dir: &Path) -> Option<u16> {
         }
     }
     None
+}
+
+/// Member folders a workspace root declares (globs like `apps/*` expanded one level).
+pub fn workspace_members(root: &Path) -> Vec<PathBuf> {
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+    let mut patterns: Vec<String> = vec![];
+    let list = |text: &str, key_re: &str| -> Vec<String> {
+        Regex::new(key_re)
+            .unwrap()
+            .captures(text)
+            .map(|c| {
+                Regex::new(r#"["']([^"']+)["']"#)
+                    .unwrap()
+                    .captures_iter(&c[1])
+                    .map(|m| m[1].to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // pyproject (uv / Poetry / PDM) and Cargo: members = [ ... ]
+    for f in ["pyproject.toml", "Cargo.toml"] {
+        let t = read(f);
+        if t.contains("workspace") {
+            patterns.extend(list(&t, r"(?s)members\s*=\s*\[(.*?)\]"));
+        }
+    }
+    // package.json: "workspaces": [..] or {"packages": [..]}
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&read("package.json")) {
+        let w = &v["workspaces"];
+        let arr = if w.is_array() {
+            w.clone()
+        } else {
+            w["packages"].clone()
+        };
+        patterns.extend(
+            arr.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from)),
+        );
+    }
+    // pnpm-workspace.yaml: packages: - 'apps/*'
+    let pnpm = read("pnpm-workspace.yaml");
+    patterns.extend(
+        Regex::new(r#"(?m)^\s*-\s*["']?([^"'\n]+?)["']?\s*$"#)
+            .unwrap()
+            .captures_iter(&pnpm)
+            .map(|c| c[1].to_string()),
+    );
+    let mut out = vec![];
+    for pat in patterns {
+        let pat = pat.trim_end_matches('/');
+        if pat.starts_with('!') {
+            continue;
+        }
+        if let Some(base) = pat.strip_suffix("/*").or_else(|| pat.strip_suffix("/**")) {
+            for e in std::fs::read_dir(root.join(base))
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+            {
+                if e.path().is_dir() {
+                    out.push(e.path());
+                }
+            }
+        } else if root.join(pat).is_dir() {
+            out.push(root.join(pat));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }

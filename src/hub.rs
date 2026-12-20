@@ -74,6 +74,7 @@ struct State {
     scenarios: Value,
     chaos: VecDeque<Value>,
     api: Value,
+    mock: Value,
     rca: Value,
     loadgen: Value,
 }
@@ -137,7 +138,7 @@ impl Hub {
         json!({
             "project": s.project, "nodes": s.nodes, "edges": s.edges,
             "requests": s.requests.iter().rev().take(200).collect::<Vec<_>>(),
-            "logs": s.logs, "stats": s.stats, "rstats": s.rstats, "phases": s.phases, "cost": s.cost, "review": s.review, "db": s.db, "scenarios": s.scenarios, "chaos": s.chaos, "api": s.api, "rca": s.rca, "loadgen": s.loadgen,
+            "logs": s.logs, "stats": s.stats, "rstats": s.rstats, "phases": s.phases, "cost": s.cost, "review": s.review, "db": s.db, "scenarios": s.scenarios, "chaos": s.chaos, "api": s.api, "mock": s.mock, "rca": s.rca, "loadgen": s.loadgen,
         })
     }
 
@@ -277,6 +278,11 @@ impl Hub {
     pub fn set_rca(&self, v: Value) {
         self.state.lock().unwrap().rca = v.clone();
         self.emit(json!({"type": "rca", "rca": v}));
+    }
+
+    pub fn set_mock(&self, v: Value) {
+        self.state.lock().unwrap().mock = v.clone();
+        self.emit(json!({"type": "mock", "mock": v}));
     }
 
     pub fn set_api(&self, v: Value) {

@@ -233,6 +233,44 @@ pub fn start(p: &Project, hub: Hub, alb_port: u16, mail_port: u16, scenarios: Sh
         let mut id_ranges: BTreeMap<String, i64> = BTreeMap::new();
         for (i, d) in p.databases.iter().enumerate() {
             if d.engine.contains("mongo") {
+                if p.fakedata.enabled {
+                    let models: Vec<_> = p
+                        .services
+                        .iter()
+                        .flat_map(|s| crate::mongoschema::models(&s.path))
+                        .collect();
+                    if models.is_empty() {
+                        hub.phase(format!(
+                            "{}: no mongoose schemas found in the code; MongoDB left empty",
+                            d.name
+                        ));
+                        continue;
+                    }
+                    let port = plan::db_port_for(&d.engine, i).to_string();
+                    let js = crate::mongoschema::script(&models, p.fakedata.rows.min(5000) as u32);
+                    let out = crate::runtime::mongo_eval(&names.db(&d.name), &d.name, &port, &js)
+                        .await
+                        .unwrap_or_default();
+                    let counts: BTreeMap<String, i64> = out
+                        .lines()
+                        .rev()
+                        .find_map(|l| serde_json::from_str(l.trim()).ok())
+                        .unwrap_or_default();
+                    let filled: Vec<_> = counts.iter().filter(|(_, n)| **n > 0).collect();
+                    let total: i64 = filled.iter().map(|(_, n)| **n).sum();
+                    hub.phase(format!(
+                        "{}: fake data in {} collection(s), {total} documents (from {} mongoose model(s))",
+                        d.name,
+                        filled.len(),
+                        models.len()
+                    ));
+                    hub.update(
+                        &format!("mongo:{}", d.name),
+                        "running",
+                        None,
+                        json!({"fakedata": {"tables": filled.len(), "rows": total, "collections": counts}}),
+                    );
+                }
                 continue;
             }
             let is_mysql = d.engine.contains("mysql");

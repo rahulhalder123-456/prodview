@@ -141,6 +141,7 @@
         </div>
         <div class="row" style="margin-top:8px;justify-content:space-between"><span class="muted" id="shapeinfo"></span><button class="act" id="lgbtn">Start</button></div>
       </div>
+      <div id="mockstats"></div>
       <div id="scenstats"></div>
       <div id="svcstats"></div>
       <table><thead><tr><th>time</th><th>req</th><th>service</th><th class="num">status</th><th class="num">ms</th></tr></thead><tbody id="reqs"></tbody></table>
@@ -480,23 +481,31 @@ const DRILLS = [
   ['latency', 'Slow responses', 'The load balancer adds 800 ms to every request of the service.', true],
   ['errors', 'Error burst', 'The load balancer fails 20% of the service\'s requests (bad deploy, dependency outage).', true],
   ['deploy', 'Rolling deploy', 'Restart every task one at a time, while traffic keeps flowing.', true],
+  ['api_slow', 'Outside API slow', 'The chosen outside API (payment, AI, email …) answers 3 s slower. Do your timeouts hold?', false],
+  ['api_down', 'Outside API down', 'The chosen outside API fails every call. Does your app degrade gracefully or fall over?', false],
 ];
 function renderChaos() {
   const svcs = S.nodes.filter(n => n.kind === 'service').map(n => n.label);
   const opts = svcs.map(n => `<option>${esc(n)}</option>`).join('');
   const log = (S.chaos || []).slice().reverse().slice(0, 30).map(e => `<div><span class="muted">${new Date(e.ts).toLocaleTimeString([], { hour12: false })}</span> ${esc(e.msg)}</div>`).join('');
-  $('chaos').innerHTML = `<div class="card"><div class="row"><label>service <select id="csvc">${opts}</select></label><label>duration <input id="csec" type="number" min="1" max="900" value="30" style="width:60px">s</label></div>
+  $('chaos').innerHTML = `<div class="card"><div class="row"><label>service <select id="csvc">${opts}</select></label><label>outside API <select id="capi"><option value="*">all</option>${Object.keys(S.mock || {}).map(a => `<option>${esc(a)}</option>`).join('')}</select></label><label>duration <input id="csec" type="number" min="1" max="900" value="30" style="width:60px">s</label></div>
     <div class="muted" style="margin-top:6px">Run a traffic shape first, then break something and watch Traffic, Database and Review.</div></div>
     <div class="card">${DRILLS.map(([a, t, d]) => `<div class="drill"><div><b>${t}</b><div class="d">${d}</div></div><button class="ghost" data-drill="${a}">Run</button></div>`).join('')}</div>
     <div class="card"><b>What happened</b><div style="margin-top:6px">${log || '<span class="muted">no drills yet</span>'}</div></div>`;
   $('chaos').querySelectorAll('[data-drill]').forEach(b => b.onclick = async () => {
-    const body = { action: b.dataset.drill, service: $('csvc').value, seconds: +$('csec').value };
+    const body = { action: b.dataset.drill, service: $('csvc').value, seconds: +$('csec').value, api: $('capi') ? $('capi').value : '*' };
     const r = await (await fetch('/api/chaos', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
     if (!r.ok) alert(r.error);
   });
 }
 // {{conv}} / {{id:patients:200}} / {{rand:1:40}} → {id}, as a reader expects
 const prettyRoute = (r) => String(r || '').replace(/\{\{\s*(?:id:[^}]+|rand:[^}]+|[A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, '{id}');
+function renderMock() {
+  const m = S.mock || {}; const keys = Object.keys(m);
+  $('mockstats').innerHTML = !keys.length ? '' : `<div class="card"><div class="row" style="justify-content:space-between"><b>Outside APIs (mocked)</b><span class="muted">nothing real is contacted</span></div>
+    <table><thead><tr><th>API</th><th class="num">calls</th><th class="num">errors</th><th class="num">p95</th></tr></thead><tbody>${
+    keys.sort((a, b) => m[b].calls - m[a].calls).map(k => `<tr><td>${esc(k)}<div class="muted q">${esc(m[k].last || '')}</div></td><td class="num">${m[k].calls}</td><td class="num ${m[k].errors ? 's5' : ''}">${m[k].errors}</td><td class="num">${(+m[k].p95).toFixed(0)} ms</td></tr>`).join('')}</tbody></table></div>`;
+}
 function renderScen() {
   const sc = S.scenarios || {}; const list = sc.list || [];
   $('scenstats').innerHTML = list.map(x => {
@@ -572,7 +581,7 @@ function dbPulses() {
     }
   }
 }
-function renderAll() { renderHeader(); draw(); showDetail(); renderStats(); renderReqs(); renderLogSel(); renderCost(); renderReview(); renderResources(); renderTimeline(); renderLoadgen(); renderDb(); renderChaos(); renderScen(); }
+function renderAll() { renderHeader(); draw(); showDetail(); renderStats(); renderReqs(); renderLogSel(); renderCost(); renderReview(); renderResources(); renderTimeline(); renderLoadgen(); renderDb(); renderChaos(); renderScen(); renderMock(); }
 
 // ---------- events ----------
 let redraw = false, reqDirty = false;
@@ -594,6 +603,7 @@ function apply(m) {
     case 'chaos': (S.chaos ||= []).push(m.event); renderChaos(); break;
     case 'journeys': S.scenario_names = m.names; $('scenpick').dataset.built = ''; renderLoadgen(); break;
     case 'rca': S.rca = m.rca; renderReview(); break;
+    case 'mock': S.mock = m.mock; renderMock(); break;
     case 'api': S.api = m.api; renderReview();
       fetch('/api/state').then(r => r.json()).then(x => { S.scenario_names = x.scenario_names; $('scenpick').dataset.built = ''; renderLoadgen(); }); break;
     case 'loadgen': S.loadgen = m.loadgen; renderLoadgen(); break;
