@@ -369,6 +369,77 @@ pub fn models(dir: &Path) -> Vec<Model> {
             }
         }
     }
+    // Fallback for schemaless native-driver apps: infer fields from `.collection("x").insertOne({...})`.
+    if out.is_empty() {
+        let native_re = Regex::new(
+            r#"\.collection\(\s*["']([A-Za-z0-9_-]+)["']\s*\)\s*\.insert(?:One|Many)\(\s*(?:\[\s*)?\{"#,
+        )
+        .unwrap();
+        for e in walkdir::WalkDir::new(dir)
+            .max_depth(8)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let p = e.path();
+            if p.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some("node_modules" | ".git" | "dist" | "build" | "test" | "tests")
+                )
+            }) {
+                continue;
+            }
+            if !matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("js" | "ts" | "mjs" | "cjs")
+            ) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if !text.contains(".collection(") {
+                continue;
+            }
+            for c in native_re.captures_iter(&text) {
+                let open = c.get(0).unwrap().end() - 1;
+                if let Some(body) = balanced(&text, open) {
+                    let fields: Vec<(String, Kind)> = pairs(body)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let val = v.trim();
+                            let kind = if val.starts_with('"')
+                                || val.starts_with('\'')
+                                || val.starts_with('`')
+                            {
+                                Kind::Str
+                            } else if val == "true" || val == "false" {
+                                Kind::Bool
+                            } else if val.starts_with('[') {
+                                Kind::Array
+                            } else if val.contains("Date(") || val.contains("Date.now") {
+                                Kind::Date
+                            } else if val.parse::<f64>().is_ok() {
+                                Kind::Num
+                            } else {
+                                Kind::Str
+                            };
+                            (k, kind)
+                        })
+                        .filter(|(k, _)| k != "_id")
+                        .collect();
+                    if !fields.is_empty() {
+                        let col = c[1].to_string();
+                        out.push(Model {
+                            name: col.clone(),
+                            collection: col,
+                            fields,
+                        });
+                    }
+                }
+            }
+        }
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);
     out

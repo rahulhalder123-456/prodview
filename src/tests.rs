@@ -1601,3 +1601,52 @@ fn source_route_scanner_handles_go_gin_groups_and_spring_boot() {
         );
     }
 }
+
+#[test]
+fn basic_auth_candidates_reads_env_and_spring_yaml_defaults() {
+    let dir = fixture(
+        "basic-auth",
+        &[(
+            "src/main/resources/application.yml",
+            "spring:\n  application:\n    name: book-api\n  security:\n    user:\n      name: ${SECURITY_USER:user}\n      password: ${SECURITY_PASSWORD:secretpw}\n",
+        )],
+    );
+    let empty_env = BTreeMap::new();
+    let got = crate::auth::basic_auth_candidates(&dir, &empty_env);
+    assert_eq!(got, vec![("user".to_string(), "secretpw".to_string())]);
+
+    let env = BTreeMap::from([
+        ("SECURITY_USER".to_string(), "admin".to_string()),
+        ("SECURITY_PASSWORD".to_string(), "admin123".to_string()),
+    ]);
+    let got2 = crate::auth::basic_auth_candidates(&dir, &env);
+    assert_eq!(got2[0], ("admin".to_string(), "admin123".to_string()));
+}
+
+#[test]
+fn native_mongo_collection_insert_fallback_infers_fields() {
+    let dir = fixture(
+        "mongo-native",
+        &[(
+            "src/orders.js",
+            "await db.collection('orders').insertOne({ email: 'a@b.com', amount: 42, paid: true });\n",
+        )],
+    );
+    let models = crate::mongoschema::models(&dir);
+    let o = models
+        .iter()
+        .find(|m| m.collection == "orders")
+        .expect("orders inferred");
+    assert!(o
+        .fields
+        .iter()
+        .any(|(k, v)| k == "email" && *v == crate::mongoschema::Kind::Str));
+    assert!(o
+        .fields
+        .iter()
+        .any(|(k, v)| k == "amount" && *v == crate::mongoschema::Kind::Num));
+    assert!(o
+        .fields
+        .iter()
+        .any(|(k, v)| k == "paid" && *v == crate::mongoschema::Kind::Bool));
+}

@@ -398,7 +398,250 @@ pub async fn infer(c: &Ctx<'_>) -> Option<(Scenario, String)> {
     if let Some(found) = registered(c, &all).await {
         return Some(found);
     }
+    if let Some(found) = basic_auth(c, &all).await {
+        return Some(found);
+    }
+    if let Some(found) = api_key_auth(c, &all).await {
+        return Some(found);
+    }
     minted(c, &all).await
+}
+
+/// Candidate `(username, password)` pairs from env vars, Spring `application.yml`/`.properties`
+/// defaults (`${SECURITY_USER:user}`), and compose files for HTTP Basic Auth probing.
+pub fn basic_auth_candidates(
+    service_dir: &std::path::Path,
+    env: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut push_pair = |u: &str, p: &str| {
+        if !u.is_empty() && !p.is_empty() && !out.iter().any(|(a, b)| a == u && b == p) {
+            out.push((u.to_string(), p.to_string()));
+        }
+    };
+    for (uk, pk) in [
+        ("SECURITY_USER", "SECURITY_PASSWORD"),
+        ("SPRING_SECURITY_USER_NAME", "SPRING_SECURITY_USER_PASSWORD"),
+        ("BASIC_AUTH_USER", "BASIC_AUTH_PASSWORD"),
+        ("BASIC_AUTH_USER", "BASIC_AUTH_PASS"),
+        ("BASIC_AUTH_USERNAME", "BASIC_AUTH_PASSWORD"),
+        ("API_USER", "API_PASSWORD"),
+        ("ADMIN_USER", "ADMIN_PASSWORD"),
+        ("ADMIN_USERNAME", "ADMIN_PASSWORD"),
+    ] {
+        if let (Some(u), Some(p)) = (env.get(uk), env.get(pk)) {
+            push_pair(u.trim(), p.trim());
+        }
+    }
+    // Parse Spring Boot defaults such as `name: ${SECURITY_USER:user}` / `password: ${SECURITY_PASSWORD:user}`.
+    let name_re = Regex::new(r"(?m)^\s*(?:spring\.security\.user\.)?name\s*[:=]\s*(?:\$\{[^:}\s]+:([^}\s]+)\}|([A-Za-z0-9_.-]+))").unwrap();
+    let pass_re = Regex::new(r"(?m)^\s*(?:spring\.security\.user\.)?password\s*[:=]\s*(?:\$\{[^:}\s]+:([^}\s]+)\}|([A-Za-z0-9_.!@#$%^-]+))").unwrap();
+    for rel in [
+        "src/main/resources/application.yml",
+        "src/main/resources/application.yaml",
+        "src/main/resources/application.properties",
+    ] {
+        let Ok(text) = std::fs::read_to_string(service_dir.join(rel)) else {
+            continue;
+        };
+        if let Some(sec_pos) = text
+            .find("security:")
+            .or_else(|| text.find("spring.security.user."))
+        {
+            let win = &text[sec_pos..text.floor_char_boundary((sec_pos + 400).min(text.len()))];
+            let u = name_re
+                .captures(win)
+                .and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().to_string()));
+            let p = pass_re
+                .captures(win)
+                .and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().to_string()));
+            if let (Some(u), Some(p)) = (u, p) {
+                push_pair(&u, &p);
+            }
+        }
+    }
+    out
+}
+
+/// Infers HTTP Basic Auth when a GET endpoint returns 401 (`WWW-Authenticate: Basic`) and
+/// a candidate credential from env/config gets 2xx on it.
+async fn basic_auth(c: &Ctx<'_>, all: &[Op]) -> Option<(Scenario, String)> {
+    let s = c.p.services.first()?;
+    let mut env = s
+        .env_file
+        .as_ref()
+        .map(|f| crate::runtime::read_env_file(&s.path.join(f)))
+        .unwrap_or_default();
+    env.extend(s.env.clone());
+    let creds = basic_auth_candidates(&s.path, &env);
+    if creds.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let get_paths: Vec<&Op> = all
+        .iter()
+        .filter(|o| o.method == "GET" && !o.path.contains('{'))
+        .collect();
+    for (user, pass) in creds {
+        let header_val = format!("Basic {}", b64(format!("{user}:{pass}").as_bytes(), false));
+        let mut verified = Vec::new();
+        for op in &get_paths {
+            let url = format!("http://127.0.0.1:{}{}", c.alb_port, op.path);
+            let Ok(unauth) = client.get(&url).send().await else {
+                continue;
+            };
+            if unauth.status().as_u16() != 401 {
+                continue;
+            }
+            let is_basic = unauth
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|h| h.to_ascii_lowercase().contains("basic"));
+            if !is_basic {
+                continue;
+            }
+            if let Ok(ok) = client
+                .get(&url)
+                .header("Authorization", &header_val)
+                .send()
+                .await
+            {
+                if ok.status().is_success() {
+                    verified.push(op.path.clone());
+                }
+            }
+        }
+        if !verified.is_empty() {
+            let steps: Vec<Step> = verified
+                .iter()
+                .map(|path| Step {
+                    name: Some(path.clone()),
+                    method: "GET".into(),
+                    path: path.clone(),
+                    json: None,
+                    form: None,
+                    headers: Default::default(),
+                    save: Default::default(),
+                    expect: None,
+                    once: false,
+                    mailbox: None,
+                })
+                .collect();
+            let first = verified[0].clone();
+            let sc = Scenario {
+                name: "Auto: Basic Auth user".into(),
+                weight: 2.0,
+                think_ms: 500,
+                vars: Default::default(),
+                headers: BTreeMap::from([("Authorization".into(), header_val)]),
+                steps,
+                lists: Default::default(),
+            };
+            return Some((
+                sc,
+                format!("HTTP Basic Auth confirmed for user '{user}' on {first}"),
+            ));
+        }
+    }
+    None
+}
+
+/// Infers API-key header auth from OpenAPI `securitySchemes` (`type: apiKey, in: header`)
+/// using matching env vars (`X-API-Key` -> `X_API_KEY` / `API_KEY`).
+async fn api_key_auth(c: &Ctx<'_>, all: &[Op]) -> Option<(Scenario, String)> {
+    let s = c.p.services.first()?;
+    let mut env = s
+        .env_file
+        .as_ref()
+        .map(|f| crate::runtime::read_env_file(&s.path.join(f)))
+        .unwrap_or_default();
+    env.extend(s.env.clone());
+    let mut header_name: Option<String> = None;
+    for schemes in [
+        c.doc["components"]["securitySchemes"].as_object(),
+        c.doc["securityDefinitions"].as_object(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for sch in schemes.values() {
+            if sch["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("apikey"))
+                && sch["in"]
+                    .as_str()
+                    .is_some_and(|i| i.eq_ignore_ascii_case("header"))
+            {
+                if let Some(n) = sch["name"].as_str() {
+                    header_name = Some(n.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let hname = header_name?;
+    let env_key = hname.to_uppercase().replace('-', "_");
+    let secret = env
+        .get(&env_key)
+        .or_else(|| env.get("API_KEY"))
+        .or_else(|| env.get("X_API_KEY"))
+        .filter(|v| !v.is_empty())?
+        .clone();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let mut verified = Vec::new();
+    for op in all
+        .iter()
+        .filter(|o| o.method == "GET" && !o.path.contains('{'))
+    {
+        let url = format!("http://127.0.0.1:{}{}", c.alb_port, op.path);
+        let Ok(unauth) = client.get(&url).send().await else {
+            continue;
+        };
+        if !matches!(unauth.status().as_u16(), 401 | 403) {
+            continue;
+        }
+        if let Ok(ok) = client.get(&url).header(&hname, &secret).send().await {
+            if ok.status().is_success() {
+                verified.push(op.path.clone());
+            }
+        }
+    }
+    if verified.is_empty() {
+        return None;
+    }
+    let first = verified[0].clone();
+    let steps = verified
+        .into_iter()
+        .map(|path| Step {
+            name: Some(path.clone()),
+            method: "GET".into(),
+            path,
+            json: None,
+            form: None,
+            headers: Default::default(),
+            save: Default::default(),
+            expect: None,
+            once: false,
+            mailbox: None,
+        })
+        .collect();
+    let sc = Scenario {
+        name: "Auto: API key client".into(),
+        weight: 2.0,
+        think_ms: 500,
+        vars: Default::default(),
+        headers: BTreeMap::from([(hname.clone(), secret)]),
+        steps,
+        lists: Default::default(),
+    };
+    Some((sc, format!("API key header '{hname}' confirmed on {first}")))
 }
 
 /// Dotted path to the first JWT-looking string in a response (e.g. `token.accessToken`).

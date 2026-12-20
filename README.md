@@ -47,7 +47,7 @@ with fake data, the AWS Emulator and a local mailbox, all listening on `127.0.0.
   (deleted right after `docker run`), never on CLI arguments. The dashboard rejects
   non-loopback `Host` headers and cross-origin mutating requests.
 
-See [docs/safety.md](docs/safety.md) and [docs/ci.md](docs/ci.md) for details.
+See [docs/safety.md](docs/safety.md), [docs/ci.md](docs/ci.md), [docs/architecture.md](docs/architecture.md), and [docs/pricing.md](docs/pricing.md) for details.
 
 Email goes to the local mailbox (http://127.0.0.1:18025). `prodview learn` reads only
 aggregates from a database you point it at, never rows, identities or free text.
@@ -64,7 +64,7 @@ aggregates from a database you point it at, never rows, identities or free text.
 | nodejs-express-sequelize-mysql | Express, Sequelize, MySQL | yes | **yes** (hard-coded MySQL login accepted locally, 1 table, 200 fake rows, 7 routes via source scan) | none | **100%** (788/788 ok, p95 2.2 ms laptop) |
 | express-rest-boilerplate | Express, Mongoose, MongoDB | yes | **yes** (Dockerfile fallback, 3 mongoose collections, 600 fake docs, 15 routes via source scan) | signup + login (`POST /v1/auth/register` → `/login`) | **100%** (122/122 public, 232/232 signed-in, p95 4.7 ms laptop) |
 | Go Gin RealWorld (`conduit-api`) | Go 1.21, Gin, SQLite (CGO) | yes | **yes** (generated CGO Dockerfile, 22 routes via Go Gin group scan, egress isolated; `check` exit 0, score 84/100) | no SQL DB attached | **100%** (98/98 ok, 216 reqs, p95 2.1 ms laptop) |
-| Spring Boot REST (`spring-boot-rest-api-postgresql`) | Java 17, Spring Boot 4.0.2, Postgres 16 | yes | **yes** (Dockerfile build, `SPRING_DATASOURCE_URL` auto-wired, 2 tables / 400 fake rows, `/v3/api-docs` 5 ops; `check` exit 0, score 82/100) | Basic Auth not inferred | 106 reqs ok (0 errors, p95 4.9 ms laptop) |
+| Spring Boot REST (`spring-boot-rest-api-postgresql`) | Java 17, Spring Boot 4.0.2, Postgres 16 | yes | **yes** (Dockerfile build, `SPRING_DATASOURCE_URL` auto-wired, 2 tables / 400 fake rows, `/v3/api-docs` 5 ops; `check --require-journeys` exit 0, score 76/100, caught p95 727 ms) | HTTP Basic Auth (`user` on `/api/books`) | **100%** (95/95 ok, 105 reqs, 2.1 KB/req observed) |
 | RealWorld Rust (`realworld-rust-axum-sqlx`) | Rust workspace, axum 0.5 / sqlx 0.5, Postgres | yes | analyze only (binary-crate filter selects `conduit-bin`/`conduit-web`, skips 4 library crates; repo pins 2022 `sqlx 0.5`) | — | — |
 | FastAPI-boilerplate | FastAPI, Postgres, Redis, alembic | yes | analyze verified (`CORS_ORIGINS` and `POSTGRES_ASYNC_PREFIX` no longer misclassified) | — | — |
 | RealWorld NestJS | NestJS 7 (2020), TypeORM, MySQL | yes | partial (`mysql:8` boots isolated; repo's 2020 `argon2@0.26.2` hits npm 10 crash on Node 22) | — | — |
@@ -73,10 +73,10 @@ aggregates from a database you point it at, never rows, identities or free text.
 
 ## Limits
 
-- Fake data supports **Postgres** (with optional `learn` profiles), **MySQL** (schema-aware `fill_mysql`), and **MongoDB** (generated from Mongoose schemas, Prisma `provider = "mongodb"` models, and Python Beanie/MongoEngine `Document` classes in `src/mongoschema.rs`; unschematized collections stay empty unless seeded by your app).
+- Fake data supports **Postgres** (with optional `learn` profiles), **MySQL** (schema-aware `fill_mysql`), and **MongoDB** (generated from Mongoose schemas, Prisma `provider = "mongodb"` models, Python Beanie/MongoEngine `Document` classes, and native `.collection().insertOne()` fallback in `src/mongoschema.rs`).
 - Outside API mocking (`src/mock.rs`) answers 26 built-in SDK hosts plus env-referenced HTTP/WS hosts locally and supports `api_slow`/`api_down` chaos drills, with generic shapes rather than full vendor SDK semantics.
-- Tested on **Windows** (`66/66` tests, clippy `1.94.1` clean) and **Linux (WSL + Docker)** (`66/66` tests, clippy `1.98.0` clean, release build, Postgres migrations, fake data, API discovery). **macOS** has not been run on a native host yet. GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) are ready, pending account-level Actions reinstatement on GitHub.
-- `install.ps1` SHA-256 verification (valid + tampered) and `install.sh` shell syntax are verified locally; no tagged GitHub Release has been published yet.
+- Tested on **Windows** (`68/68` tests, clippy `1.94.1` clean) and **Linux (WSL + Docker)** (`68/68` tests in `0.50 s`, clippy `1.98.0` clean, release build, Postgres migrations, fake data, API discovery). **macOS** has not been run on a native host yet. GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) are ready, pending account-level Actions reinstatement on GitHub.
+- `scripts/package.ps1` packaged/SHA-256-verified/extracted/ran `prodview 0.1.0` locally, `install.ps1` SHA-256 tamper verification passed, and `install.sh` + `scripts/package.sh` passed `sh -n` in WSL; no tagged GitHub Release has been published yet.
 - The emulator records ECS tasks but does not run them; prodview runs the containers. Real AWS behaviour such as IAM enforcement, autoscaling, latency between zones, and managed failover is not reproduced.
 - The emulator issues new credentials and a new certificate on every start, so every `up` provisions a fresh environment; databases start empty unless seeded or migrated.
 - Not simulated yet: WebSockets, queue consumers and cron workers, GraphQL/gRPC.
