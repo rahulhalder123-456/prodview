@@ -736,6 +736,12 @@ async fn up(
 fn print_plan(p: &project::Project, egress_isolated: bool) {
     println!("prodview will, on this machine only:");
     for s in &p.services {
+        if project::is_static_only(&s.path) {
+            println!(
+                "  notice        {} is a static site (index.html, no backend found): only the load balancer and page serving are simulated; databases, logins and user journeys do not apply",
+                s.name
+            );
+        }
         let how = if s.generated_dockerfile {
             "a generated image".into()
         } else {
@@ -1115,6 +1121,15 @@ async fn run_check(
         .as_object()
         .map(|m| m.values().filter_map(|s| s["total"].as_f64()).sum::<f64>())
         .unwrap_or(0.0);
+    let total_errors = snap["stats"]
+        .as_object()
+        .map(|m| m.values().filter_map(|s| s["errors"].as_f64()).sum::<f64>())
+        .unwrap_or(0.0);
+    let error_rate = if total_requests > 0.0 {
+        total_errors / total_requests
+    } else {
+        1.0
+    };
     let max_p95 = snap["stats"]
         .as_object()
         .map(|m| {
@@ -1132,7 +1147,14 @@ async fn run_check(
     let journey_rate = if it > 0.0 { ok / it } else { 0.0 };
     let journey_pct = (journey_rate * 1000.0).round() / 10.0;
     let score = review["score"].as_i64().unwrap_or(0);
-    let pass = discovered && ran && high == 0 && (list.is_empty() || journey_rate >= 0.98);
+    let pass = discovered
+        && ran
+        && high == 0
+        && if list.is_empty() {
+            error_rate < 0.02
+        } else {
+            journey_rate >= 0.98
+        };
     let docker_ver = tokio::process::Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .output()

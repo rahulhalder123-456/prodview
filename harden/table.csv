@@ -1,11 +1,11 @@
 id,bar,what it must get right,eval (how it is tested),result
-1,launch-blocking,No data leaks: no internet from containers; real DB hosts refused; live keys blanked,curl to the internet from the app container fails; a remote DATABASE_URL is refused,
-2,launch-blocking,Postgres app works end to end,RealWorld Express: up; fake rows > 0; journeys >= 95%,
-3,launch-blocking,MySQL app works end to end,nodejs-express-sequelize-mysql: up; tables > 0; journeys >= 95%,
-4,launch-blocking,MongoDB app works end to end,express-rest-boilerplate: fake documents > 0; >= 1 journey >= 95%,
-5,launch-blocking,Outside APIs are mocked,a call to api.openai.com from the app container gets the mock's answer; api_down drill makes it fail,
-6,launch-blocking,Traffic + chaos show effects,spike raises rps; db_down drill gives errors; recovers after,
-7,good-enough,Cost + root cause,monthly $ present for lean ap-south-1; RCA names the DB during db_down,
-8,good-enough,Unsupported is flagged,a folder with no backend ends with a clear unsupported message (no crash/hang),
-9,good-enough,prodview check for CI,exit 0 on RealWorld Express; exit 1 when journeys break,
-10,good-enough,Playground (slim),not built: cut unless every other row passes,
+1,launch-blocking,No data leaks: no internet from containers; real DB hosts refused; live keys blanked,curl to the internet from the app container fails; a remote DATABASE_URL is refused,PASS (egress/DNS blocked; outside DATABASE_URL rewritten to local 127.0.0.1 and refused in safety guard tests)
+2,launch-blocking,Postgres app works end to end,RealWorld Express: up; fake rows > 0; journeys >= 95%,PASS (8 tables migrated; 1480 fake rows; 20 source-scan routes; 100.0% journeys)
+3,launch-blocking,MySQL app works end to end,nodejs-express-sequelize-mysql: up; tables > 0; journeys >= 95%,PASS (1 table; 200 fake rows; app login accepted locally; 788/788 journeys ok; 824 reqs; 0 errors)
+4,launch-blocking,MongoDB app works end to end,express-rest-boilerplate: fake documents > 0; >= 1 journey >= 95%,PASS (3 mongoose collections; 600 fake docs; signup+login inferred; 122/122 public and 232/232 signed-in ok)
+5,launch-blocking,Outside APIs are mocked,a call to api.openai.com from the app container gets the mock's answer; api_down drill makes it fail,PASS (200 with choices from mock; dashboard counted 2 calls; api_down returned 503)
+6,launch-blocking,Traffic + chaos show effects,spike raises rps; db_down drill gives errors; recovers after,PASS (rps 8.0 -> 103.6 under 40 users; db_down errors 0 -> 45 -> 68 then 68 20s after recovery)
+7,good-enough,Cost + root cause,monthly $ present for lean ap-south-1; RCA names the DB during db_down,PASS (lean ap-south-1 = $75.84/mo; RCA reported database app stopped answering for 25s)
+8,good-enough,Unsupported is flagged,a folder with no backend ends with a clear unsupported message (no crash/hang),PASS (README-only prints unsupported message; index.html-only prints static-site notice)
+9,good-enough,prodview check for CI,exit 0 on RealWorld Express; exit 1 when journeys break,PASS (RealWorld Express: PASS score 82/100 100.0% ok exit 0; broken journey: FAIL score 69/100 0.0% ok exit 1)
+10,good-enough,Playground (slim),not built: cut unless every other row passes,CUT (deferred by plan)

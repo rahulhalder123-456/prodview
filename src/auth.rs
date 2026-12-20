@@ -443,7 +443,9 @@ async fn registered(c: &Ctx<'_>, all: &[Op]) -> Option<(Scenario, String)> {
         for n in names {
             let v = if is_password(&n) {
                 json!(TEST_PASSWORD)
-            } else if n.to_lowercase().contains("email") || is_identity(&n) && !n.to_lowercase().contains("user") {
+            } else if n.to_lowercase().contains("email")
+                || is_identity(&n) && !n.to_lowercase().contains("user")
+            {
                 json!(email)
             } else if n.to_lowercase().contains("user") {
                 json!(email.split('@').next().unwrap_or("pvuser"))

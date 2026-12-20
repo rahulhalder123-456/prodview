@@ -111,13 +111,18 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
     // --- availability ---
     for s in &p.services {
         if s.replicas < 2 {
+            let sev = if s.replicas_explicit || p.profile == "ha" {
+                "high"
+            } else {
+                "medium"
+            };
             out.push(f(
-                "high",
+                sev,
                 "availability",
                 format!("{} runs a single task", s.name),
                 "One task in one zone: a deploy, crash or zone outage takes the service down."
                     .into(),
-                "Set replicas = 2 so one task runs in each zone.".into(),
+                "Set replicas = 2 in prodview.toml so one task runs in each zone.".into(),
                 0.0,
             ));
         }

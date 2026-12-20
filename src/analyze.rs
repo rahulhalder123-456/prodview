@@ -605,7 +605,11 @@ pub fn apply(p: &mut Project, a: &Analysis) {
                     .filter(|_| !multi && kind != "mongodb")
                     .map(|(u, pw, _)| (u.clone(), pw.clone())),
             });
-            if let Some((_, _, db)) = a.hardcoded_login.as_ref().filter(|_| !multi && kind != "mongodb") {
+            if let Some((_, _, db)) = a
+                .hardcoded_login
+                .as_ref()
+                .filter(|_| !multi && kind != "mongodb")
+            {
                 if db.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     p.databases.last_mut().unwrap().name = db.clone();
                 }

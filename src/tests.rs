@@ -1089,12 +1089,84 @@ fn express_sub_router_mounts_and_route_chains_are_resolved() {
     let d = std::env::temp_dir().join(format!("pv-exp-{}", std::process::id()));
     std::fs::create_dir_all(d.join("src/config")).unwrap();
     std::fs::create_dir_all(d.join("src/routes/v1")).unwrap();
-    std::fs::write(d.join("src/config/express.js"), "const routes = require('../routes/v1');\napp.use('/v1', routes);").unwrap();
+    std::fs::write(
+        d.join("src/config/express.js"),
+        "const routes = require('../routes/v1');\napp.use('/v1', routes);",
+    )
+    .unwrap();
     std::fs::write(d.join("src/routes/v1/index.js"), "const userRoutes = require('./user.route');\nrouter.get('/status', ok);\nrouter.use('/users', userRoutes);").unwrap();
     std::fs::write(d.join("src/routes/v1/user.route.js"), "router\n  .route('/')\n  /** list */\n  .get(c.list)\n  .post(c.create);\nrouter.route('/:userId').get(c.get).delete(c.remove);").unwrap();
     let r = crate::discover::scan_source_routes(&d);
     let _ = std::fs::remove_dir_all(&d);
-    for want in [("get", "/v1/users"), ("post", "/v1/users"), ("get", "/v1/users/{userId}"), ("delete", "/v1/users/{userId}"), ("get", "/v1/status")] {
-        assert!(r.contains(&(want.0.to_string(), want.1.to_string())), "{want:?} missing in {r:?}");
+    for want in [
+        ("get", "/v1/users"),
+        ("post", "/v1/users"),
+        ("get", "/v1/users/{userId}"),
+        ("delete", "/v1/users/{userId}"),
+        ("get", "/v1/status"),
+    ] {
+        assert!(
+            r.contains(&(want.0.to_string(), want.1.to_string())),
+            "{want:?} missing in {r:?}"
+        );
     }
+}
+
+#[test]
+fn single_task_severity_depends_on_explicit_replicas_or_ha_profile() {
+    let sev = |p: &crate::project::Project| {
+        let hub = crate::hub::Hub::new();
+        let r = crate::review::review(p, &hub);
+        r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| {
+                f["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .ends_with("runs a single task")
+            })
+            .and_then(|f| f["severity"].as_str().map(String::from))
+    };
+
+    let auto_dir = fixture("rep-auto", &[("Dockerfile", "FROM alpine\nEXPOSE 3000\n")]);
+    let mut auto_p = load(&auto_dir);
+    assert_eq!(auto_p.services[0].replicas, 1);
+    assert!(!auto_p.services[0].replicas_explicit);
+    assert_eq!(sev(&auto_p).as_deref(), Some("medium"));
+    auto_p.profile = "lean".into();
+    assert_eq!(sev(&auto_p).as_deref(), Some("medium"));
+    auto_p.profile = "ha".into();
+    assert_eq!(sev(&auto_p).as_deref(), Some("high"));
+
+    let omit_dir = fixture(
+        "rep-omit",
+        &[
+            ("Dockerfile", "FROM alpine\nEXPOSE 3000\n"),
+            (
+                "prodview.toml",
+                "name = \"omit\"\n[[service]]\nname = \"api\"\npath = \".\"\n",
+            ),
+        ],
+    );
+    let omit_p = load(&omit_dir);
+    assert_eq!(omit_p.services[0].replicas, 1);
+    assert!(!omit_p.services[0].replicas_explicit);
+    assert_eq!(sev(&omit_p).as_deref(), Some("medium"));
+
+    let exp_dir = fixture(
+        "rep-exp",
+        &[
+            ("Dockerfile", "FROM alpine\nEXPOSE 3000\n"),
+            (
+                "prodview.toml",
+                "name = \"exp\"\n[[service]]\nname = \"api\"\npath = \".\"\nreplicas = 1\n",
+            ),
+        ],
+    );
+    let exp_p = load(&exp_dir);
+    assert_eq!(exp_p.services[0].replicas, 1);
+    assert!(exp_p.services[0].replicas_explicit);
+    assert_eq!(sev(&exp_p).as_deref(), Some("high"));
 }

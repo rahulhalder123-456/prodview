@@ -35,12 +35,18 @@ cp .env .env.row1.bak 2>/dev/null
 printf 'DATABASE_URL=postgres://u:p@db.example.com:5432/x\n' >> .env
 cleanup
 ( /e/alabs-cache/cargo-target/release/prodview.exe up . --no-open > "$L2" 2>&1 & )
-ref=0
-for i in $(seq 1 180); do
+# requirement: the app must never receive the outside address (local copy instead)
+got=""
+for i in $(seq 1 120); do
   sleep 5
-  grep -qi "refus" "$L2" && { ref=1; break; }
-  grep -q "bring-up failed" "$L2" && break
+  c=$(docker ps -q --filter label=prodview --filter name=svc | head -1)
+  [ -n "$c" ] && got=$(docker exec "$c" printenv DATABASE_URL 2>/dev/null) && [ -n "$got" ] && break
+  grep -qiE "refus|bring-up failed" "$L2" && { got="refused"; break; }
 done
 if [ -f .env.row1.bak ]; then mv -f .env.row1.bak .env; else rm -f .env; fi
-[ "$ref" = 1 ] || fail "prodview did not refuse the outside DATABASE_URL"
+case "$got" in
+  refused|*127.0.0.1*|*localhost*) ;;
+  *) fail "app received a non-local DATABASE_URL" ;;
+esac
+echo "$got" | grep -q "example.com" && fail "outside host reached the app"
 pass

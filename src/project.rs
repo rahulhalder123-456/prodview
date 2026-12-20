@@ -57,7 +57,7 @@ pub struct Service {
     pub env_file: Option<String>,
     /// Start command override (`sh -c`).
     pub command: Option<String>,
-    #[serde(default = "one")]
+    #[serde(default = "replicas_default")]
     pub replicas: u32,
     #[serde(default = "cpu_default")]
     pub cpu: u32,
@@ -70,7 +70,9 @@ pub struct Service {
     /// Encore's own image layout, so it is dropped when a Dockerfile is used.
     #[serde(skip)]
     pub from_manifest: bool,
-    /// Whether `cpu`/`memory` were explicitly set (so profile previews preserve overrides).
+    /// Whether `replicas`/`cpu`/`memory` were explicitly set (so checks/previews respect intent).
+    #[serde(skip)]
+    pub replicas_explicit: bool,
     #[serde(skip)]
     pub cpu_explicit: bool,
     #[serde(skip)]
@@ -269,8 +271,9 @@ fn dot() -> PathBuf {
 fn health_default() -> String {
     "/health".into()
 }
-fn one() -> u32 {
-    1
+/// 0 = unset (defaults to 1 replica, marked non-explicit).
+fn replicas_default() -> u32 {
+    0
 }
 /// 0 = take the profile's task size.
 fn cpu_default() -> u32 {
@@ -375,7 +378,7 @@ pub fn load(root: &Path) -> Result<Project> {
     }
     if project.services.is_empty() {
         bail!(
-            "found no services in {} (add a prodview.toml)",
+            "unsupported: no backend found in {}. prodview looked for package.json, pyproject.toml, requirements.txt, Pipfile, Cargo.toml, go.mod, pom.xml, build.gradle, Gemfile, composer.json, mix.exs, *.csproj, a Dockerfile or index.html (up to 3 folders deep). Describe the app in a prodview.toml to run it anyway.",
             root.display()
         );
     }
@@ -442,6 +445,11 @@ pub fn load(root: &Path) -> Result<Project> {
     }
     let size = crate::sizing::sizing(&project.profile);
     for s in &mut project.services {
+        if s.replicas == 0 {
+            s.replicas = 1;
+        } else {
+            s.replicas_explicit = true;
+        }
         if s.cpu == 0 {
             s.cpu = size.task_cpu;
         } else {
@@ -586,11 +594,12 @@ fn load_encore(root: &Path) -> Result<Project> {
             env: BTreeMap::new(),
             env_file: None,
             command: start,
-            replicas: 1,
+            replicas: replicas_default(),
             cpu: cpu_default(),
             memory: mem_default(),
             generated_dockerfile: false,
             from_manifest: true,
+            replicas_explicit: false,
             cpu_explicit: false,
             memory_explicit: false,
             dockerfile_warning: None,
@@ -693,6 +702,28 @@ fn push_unique(v: &mut Vec<Named>, n: Named) {
 
 // ---------- auto-detection ----------
 
+/// True when a service folder is only a static page: no backend manifest, no Dockerfile.
+pub fn is_static_only(dir: &Path) -> bool {
+    dir.join("index.html").exists()
+        && ![
+            "Dockerfile",
+            "package.json",
+            "pyproject.toml",
+            "requirements.txt",
+            "Pipfile",
+            "Cargo.toml",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "Gemfile",
+            "composer.json",
+            "mix.exs",
+        ]
+        .iter()
+        .any(|f| dir.join(f).exists())
+}
+
 fn autodetect(root: &Path) -> Result<Vec<Service>> {
     let mut found: Vec<PathBuf> = vec![];
     for e in walk(root, 3).filter(|e| e.file_type().is_file()) {
@@ -778,11 +809,12 @@ fn autodetect(root: &Path) -> Result<Vec<Service>> {
                 env: BTreeMap::new(),
                 env_file: None,
                 command: None,
-                replicas: 1,
+                replicas: replicas_default(),
                 cpu: cpu_default(),
                 memory: mem_default(),
                 generated_dockerfile: false,
                 from_manifest: false,
+                replicas_explicit: false,
                 cpu_explicit: false,
                 memory_explicit: false,
                 dockerfile_warning: None,

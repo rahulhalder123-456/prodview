@@ -19,7 +19,7 @@ prodview check . --json --baseline baseline.json
 ```
 
 The JSON output includes:
-- `pass` (`true` only if bring-up completed, discovery finished, at least one request/journey ran, `counts.high == 0`, and journey success rate >= 98%)
+- `pass` (`true` only if bring-up completed, discovery finished, at least one request/journey ran, `counts.high == 0`, and either journey success rate >= 98% or error rate < 2% when no journeys are defined; an auto-detected default single task is `medium` on `lean`/`standard` and `high` only when `replicas = 1` is explicit or `profile = "ha"`)
 - `score`, `counts`, `findings`, `incidents`, `journeys`, `api`
 - `p95_ms`, `journey_success`, `baseline_delta` (`score_delta`, `p95_delta_pct`, `journey_delta_pct`)
 - `environment` (`os`, `arch`, `host_cpus`, `docker_version`, `egress_isolated`, `loopback_rtt_ms`)

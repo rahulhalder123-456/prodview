@@ -451,7 +451,12 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
 
     let chain_re = Regex::new(r#"\.route\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap();
     let chain_m = Regex::new(r"\.(get|post|put|patch|delete)\s*\(").unwrap();
-    let mounts = express_mounts(&files.iter().map(|e| e.path().to_path_buf()).collect::<Vec<_>>());
+    let mounts = express_mounts(
+        &files
+            .iter()
+            .map(|e| e.path().to_path_buf())
+            .collect::<Vec<_>>(),
+    );
 
     // First pass: detect global API prefix.
     for e in &files {
@@ -572,12 +577,14 @@ pub fn scan_source_routes(dir: &Path) -> Vec<(String, String)> {
 /// Express sub-router mounts: `x.use('/prefix', var)` where `var = require('./file')`.
 /// Returns each mounted file's full prefix chain (e.g. user.route.js -> /v1/users).
 fn express_mounts(files: &[PathBuf]) -> BTreeMap<PathBuf, String> {
-    let req_re =
-        Regex::new(r#"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"](\.[^'"]+)['"]\s*\)"#)
-            .unwrap();
+    let req_re = Regex::new(
+        r#"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"](\.[^'"]+)['"]\s*\)"#,
+    )
+    .unwrap();
     let imp_re = Regex::new(r#"import\s+([A-Za-z_$][\w$]*)\s+from\s+['"](\.[^'"]+)['"]"#).unwrap();
-    let use_re = Regex::new(r#"\.use\(\s*['"](/[^'"]*)['"]\s*,\s*(?:[^,()]+,\s*)*([A-Za-z_$][\w$]*)\s*\)"#)
-        .unwrap();
+    let use_re =
+        Regex::new(r#"\.use\(\s*['"](/[^'"]*)['"]\s*,\s*(?:[^,()]+,\s*)*([A-Za-z_$][\w$]*)\s*\)"#)
+            .unwrap();
     let resolve = |from: &Path, rel: &str| -> Option<PathBuf> {
         let base = from.parent()?.join(rel);
         [
@@ -594,7 +601,9 @@ fn express_mounts(files: &[PathBuf]) -> BTreeMap<PathBuf, String> {
     // edges: parent file -> (prefix, child file)
     let mut edges: Vec<(PathBuf, String, PathBuf)> = vec![];
     for f in files {
-        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
+        };
         let Ok(fc) = f.canonicalize() else { continue };
         let vars: BTreeMap<String, String> = req_re
             .captures_iter(&text)
@@ -609,7 +618,9 @@ fn express_mounts(files: &[PathBuf]) -> BTreeMap<PathBuf, String> {
     }
     let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
     for f in files {
-        let Ok(mut cur) = f.canonicalize() else { continue };
+        let Ok(mut cur) = f.canonicalize() else {
+            continue;
+        };
         let mut chain: Vec<String> = vec![];
         for _ in 0..8 {
             match edges.iter().find(|(_, _, c)| *c == cur) {

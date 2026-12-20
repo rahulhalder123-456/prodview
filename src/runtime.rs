@@ -562,7 +562,10 @@ pub async fn start_datastores(p: &Project, names: &Names, mail_port: u16, hub: &
                 // the app's own hard-coded login, over TCP only; prodview keeps the socket
                 let q = |x: &str| x.replace('\\', "").replace('\'', "''");
                 let sql = if user == "root" {
-                    format!("ALTER USER 'root'@'%' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;", q(pw))
+                    format!(
+                        "ALTER USER 'root'@'%' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;",
+                        q(pw)
+                    )
                 } else {
                     format!(
                         "CREATE USER IF NOT EXISTS '{u}'@'%' IDENTIFIED BY '{p}'; GRANT ALL ON *.* TO '{u}'@'%'; FLUSH PRIVILEGES;",
@@ -652,7 +655,7 @@ pub async fn start_datastores(p: &Project, names: &Names, mail_port: u16, hub: &
 }
 
 /// Pipes SQL into mysql inside a MySQL container; returns the number of errors.
-pub async fn mysql_exec(names: &Names, db: &str, port: &str, sql: Vec<u8>) -> Result<usize> {
+pub async fn mysql_exec(names: &Names, db: &str, _port: &str, sql: Vec<u8>) -> Result<usize> {
     let mut child = Command::new("docker")
         .args([
             "exec",
@@ -680,7 +683,7 @@ pub async fn mysql_exec(names: &Names, db: &str, port: &str, sql: Vec<u8>) -> Re
 }
 
 /// Runs one query in a MySQL container and returns its raw tab-separated output (no headers).
-pub async fn mysql_value(container: &str, db: &str, port: &str, query: &str) -> Result<String> {
+pub async fn mysql_value(container: &str, db: &str, _port: &str, query: &str) -> Result<String> {
     docker(&[
         "exec",
         container,

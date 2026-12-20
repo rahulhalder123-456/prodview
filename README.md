@@ -14,7 +14,7 @@ cd your-backend
 prodview doctor      # verify Docker, cached images, and ports
 prodview analyze     # what it found; starts nothing
 prodview             # run it; dashboard at http://127.0.0.1:7700, Ctrl+C removes everything
-prodview check       # CI: run every journey for 60 s, print a score, exit 1 on high findings
+prodview check       # CI: run every journey for 60 s, print a score, exit 1 on high findings or failing journeys
 ```
 
 If your terminal says `prodview` is not recognized right after installing, the
@@ -41,7 +41,8 @@ with fake data, the AWS Emulator and a local mailbox, all listening on `127.0.0.
     Anthropic `sk-ant-`, Google `AIza`, npm, PyPI, HuggingFace) → **blanked**;
   - `AWS_ENDPOINT_URL*` (including baked image `ENV`) → forced back to the local emulator;
   - other non-local `http(s)`/`ws(s)`/`grpc(s)` endpoints (including embedded URLs inside
-    compound values) → warned and blocked by egress isolation.
+    compound values) → warned, routed to the local mock (`src/mock.rs`) for HTTP/WS URLs and
+    well-known SDK hosts, and blocked from reaching the internet by egress isolation.
 - **Host privacy**: container environments are passed via a temporary `0600` `--env-file`
   (deleted right after `docker run`), never on CLI arguments. The dashboard rejects
   non-loopback `Host` headers and cross-origin mutating requests.
@@ -59,15 +60,20 @@ aggregates from a database you point it at, never rows, identities or free text.
 | RiteFood | LoopBack/Node, Postgres, `npm run migrate` + SQL | yes | yes | OTP via email | 100% |
 | agrotick backend | FastAPI, SQL migrations | yes | yes (app's own missing `boto3` found) | — | — |
 | RealWorld FastAPI | FastAPI, Postgres, alembic | yes | no: the repo's own Dockerfile no longer builds (pins Poetry 1.1); prodview reports it. Also exposed a 32-char AWS name limit, now fixed | — | — |
-| RealWorld Express | Express, Prisma, Postgres | yes | **yes** (auto-skipped broken Nx Dockerfile, Prisma OpenSSL, 8 tables migrated, 1,480 fake rows, 20 routes via source scan, egress isolated) | no OpenAPI/secret | **100%** (118/118 runs, 260 reqs, p95 8.6 ms laptop) |
+| RealWorld Express | Express, Prisma, Postgres | yes | **yes** (auto-skipped broken Nx Dockerfile, Prisma OpenSSL, 8 tables migrated, 1,480 fake rows, 20 routes via source scan, egress isolated; `check` exit 0, score 82/100) | no OpenAPI/secret | **100%** (p95 8.6 ms laptop) |
+| nodejs-express-sequelize-mysql | Express, Sequelize, MySQL | yes | **yes** (hard-coded MySQL login accepted locally, 1 table, 200 fake rows, 7 routes via source scan) | none | **100%** (788/788 ok, p95 2.2 ms laptop) |
+| express-rest-boilerplate | Express, Mongoose, MongoDB | yes | **yes** (Dockerfile fallback, 3 mongoose collections, 600 fake docs, 15 routes via source scan) | signup + login (`POST /v1/auth/register` → `/login`) | **100%** (122/122 public, 232/232 signed-in, p95 4.7 ms laptop) |
 | RealWorld NestJS | NestJS 7 (2020), TypeORM, MySQL | yes | partial (`mysql:8` boots isolated; repo's 2020 `argon2@0.26.2` hits npm 10 crash on Node 22) | — | — |
 | RealWorld axum | Rust axum / sqlx 0.5 (2021), Postgres | yes | partial (`HMAC_KEY` synthesized, port 8080 detected; repo's 2021 `sqlx-core` fails on Rust 1.94) | — | — |
 | RealWorld Django | Django 1.10 (2017) | yes | not yet (targets EOL Python/Django 1.10) | — | — |
 
 ## Limits
 
-- Fake data supports **Postgres** (with optional `learn` profiles) and **MySQL** (schema-aware `fill_mysql`); **MongoDB** starts and is monitored via `dbwatch`/`chaos`, but collections stay empty unless seeded by your app.
-- Tested on **Windows**; Linux and macOS CI builds are configured (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) with Unix UID/GID and `0600` env-file handling, but not yet field-tested on a live Linux/macOS host.
+- Fake data supports **Postgres** (with optional `learn` profiles), **MySQL** (schema-aware `fill_mysql`), and **MongoDB** (generated from Mongoose schemas in `src/mongoschema.rs`; non-Mongoose collections stay empty unless seeded by your app).
+- Outside API mocking (`src/mock.rs`) answers 26 built-in SDK hosts plus env-referenced HTTP/WS hosts locally and supports `api_slow`/`api_down` chaos drills, with generic shapes rather than full vendor SDK semantics.
+- Tested on **Windows** and verified on **Linux (WSL + Docker)** for release build, Postgres migrations, fake data, and API discovery; **macOS** has not been run on a native host yet. GitHub Actions workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) are ready but have not run on GitHub yet.
+- The emulator records ECS tasks but does not run them; prodview runs the containers. Real AWS behaviour such as IAM enforcement, autoscaling, latency between zones, and managed failover is not reproduced.
+- The emulator issues new credentials and a new certificate on every start, so every `up` provisions a fresh environment; databases start empty unless seeded or migrated.
 - Not simulated yet: WebSockets, queue consumers and cron workers, GraphQL/gRPC.
 - Access logs carry no request bodies, so `learn-flows` replays reads only.
 - The cost table uses approximate list prices (`2026-Q4`) kept in `src/sizing.rs` / `src/cost.rs`, not live AWS billing.
@@ -196,6 +202,7 @@ language (Python, Node, Go, Rust, static). Each process gets `PORT` (and
 | ECS cluster (Fargate), task definitions, services, IAM execution role | created | one Docker container per replica, with CPU/memory limits |
 | ECR repository, CloudWatch log group per service | created | logs streamed to the dashboard |
 | RDS (Postgres/MySQL) | instance recorded | `postgres:17` / `mysql:8` container |
+| MongoDB / DocumentDB | modeled in cost/review | `mongo:7` container (Mongoose fake data) |
 | ElastiCache Redis | replication group recorded | `redis:7` container |
 | S3, SQS (+DLQ), SNS, Secrets Manager | created | served by the emulator |
 | EKS (`compute = "eks"`) | drawn and priced only | containers still run on Docker |
@@ -349,8 +356,8 @@ peak users and the cycle length in the Traffic tab.
 
 The Chaos tab breaks one piece while traffic runs, then recovers by itself: kill a
 task (ECS replaces it), zone outage, database down, database slow, flush the cache,
-cache down, slow responses or an error burst injected at the load balancer, and a
-rolling deploy. The load balancer health-checks every task like an ALB target group
+cache down, outside API slow/down (`api_slow`/`api_down`), slow responses or an error
+burst injected at the load balancer, and a rolling deploy. The load balancer health-checks every task like an ALB target group
 (unhealthy after 2 failed checks, back after 2 passing ones), so you see the real
 detection window, not a permanent 50% failure.
 
@@ -366,17 +373,10 @@ external systems.
 
 ## Cost estimate
 
-Prices are approximate us-east-1 on-demand list prices kept in `src/cost.rs`; they are
-not fetched live. It assumes RDS and ElastiCache are Multi-AZ, one NAT gateway, and
-~10 KB per response for data transfer. Treat it as an order of magnitude.
-
-## Limits
-
-- The emulator records ECS tasks but does not run them; prodview runs the containers.
-- Real AWS behaviour such as IAM enforcement, autoscaling, latency between zones,
-  and managed failover is not reproduced.
-- The emulator issues new credentials and a new certificate on every start, so every
-  `up` provisions a fresh environment; databases start empty unless seeded.
+Prices are approximate on-demand list prices (`2026-Q4`, scaled by region in `src/sizing.rs` /
+`src/cost.rs`); they are not fetched live. Response payload size uses observed traffic bytes
+when available (falling back to ~10 KB per request) and includes a low/mid/high uncertainty
+range. Treat it as an order of magnitude.
 
 ## Build
 
