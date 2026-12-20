@@ -63,10 +63,9 @@ pub fn classify(key: &str, value: &str) -> Option<&'static str> {
         Some("rabbitmq")
     } else if scheme("smtp")
         || scheme("smtps")
-        || matches!(
-            k.as_str(),
-            "SMTP_HOST" | "SMTP_SERVER" | "EMAIL_HOST" | "MAIL_HOST"
-        )
+        || (crate::safety::is_mail_host_key(&k)
+            && !crate::safety::is_email_address(&v)
+            && !crate::safety::is_non_host_value(&v))
     {
         Some("smtp")
     } else if k.contains("KAFKA_BROKERS") || k.contains("KAFKA_BOOTSTRAP") {
@@ -656,6 +655,11 @@ pub fn apply(p: &mut Project, a: &Analysis) {
             .find(|f| s.path.join(f).exists())
             .map(|f| f.to_string());
         }
+        let env_vals = s
+            .env_file
+            .as_ref()
+            .map(|f| crate::runtime::read_env_file(&s.path.join(f)))
+            .unwrap_or_default();
         for (k, kind) in &a.external {
             if wired.contains(k) || s.env.contains_key(k) {
                 continue;
@@ -669,8 +673,20 @@ pub fn apply(p: &mut Project, a: &Analysis) {
                     );
                 } else {
                     // email goes to the simulated mailbox instead of the real server
-                    let prefix = k.trim_end_matches("HOST").trim_end_matches("SERVER");
-                    s.env.insert(k.clone(), "127.0.0.1".into());
+                    let prefix =
+                        crate::safety::mail_key_prefix(k).unwrap_or_else(|| "SMTP_".to_string());
+                    let orig = env_vals.get(k).map(String::as_str).unwrap_or("");
+                    let has_port = orig.rsplit_once(':').is_some_and(|(_, p)| {
+                        !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                    });
+                    s.env.insert(
+                        k.clone(),
+                        if has_port {
+                            format!("127.0.0.1:{}", crate::runtime::SMTP_PORT)
+                        } else {
+                            "127.0.0.1".into()
+                        },
+                    );
                     s.env.insert(
                         format!("{prefix}PORT"),
                         crate::runtime::SMTP_PORT.to_string(),
@@ -693,11 +709,7 @@ pub fn apply(p: &mut Project, a: &Analysis) {
         if let Some(f) = &s.env_file {
             if crate::runtime::read_env_file(&s.path.join(f))
                 .keys()
-                .any(|k| {
-                    let k = k.to_uppercase();
-                    (k.starts_with("EMAIL_") || k.starts_with("SMTP_") || k.starts_with("MAIL_"))
-                        && (k.ends_with("_HOST") || k.ends_with("_SERVER"))
-                })
+                .any(|k| crate::safety::is_mail_host_key(k))
             {
                 p_mail = true;
             }

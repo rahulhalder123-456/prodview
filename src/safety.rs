@@ -254,6 +254,7 @@ const SPLIT_PREFIXES: &[&str] = &[
     "SMTP",
     "EMAIL",
     "MAIL",
+    "MAILER",
 ];
 const SPLIT_SUFFIXES: &[&str] = &[
     "_HOST",
@@ -266,7 +267,111 @@ const SPLIT_SUFFIXES: &[&str] = &[
     "_NODES",
     "_BOOTSTRAP_SERVERS",
 ];
+const MAIL_PREFIXES: &[&str] = &["SMTP_", "EMAIL_", "MAIL_", "MAILER_"];
+const MAIL_HOST_SUFFIXES: &[&str] = &["_HOST", "_HOSTNAME", "_SERVER", "_ADDR", "_ADDRESS"];
 const WARN_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "grpc", "grpcs"];
+
+/// True for values shaped like an email address (`local@domain.tld`), never a server host.
+pub fn is_email_address(v: &str) -> bool {
+    let s = v.trim();
+    if s.is_empty() || s.contains("://") || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return false;
+    }
+    let ok_domain = domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let tld = domain.rsplit('.').next().unwrap_or("");
+    ok_domain
+        && !domain.starts_with(['.', '-'])
+        && !domain.ends_with(['.', '-'])
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// True for non-host values commonly placed in `*_HOST`/`*_ADDRESS` vars (booleans, numbers, Unix sockets).
+pub fn is_non_host_value(v: &str) -> bool {
+    let s = v.trim().to_lowercase();
+    s.is_empty()
+        || matches!(
+            s.as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "none" | "null"
+        )
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn is_mail_prefix_key(key: &str) -> bool {
+    let ku = key.to_uppercase();
+    MAIL_PREFIXES.iter().any(|p| ku.starts_with(p))
+}
+
+/// True for mail sender/identity fields (`SMTP_EMAIL_ADDRESS`, `MAIL_FROM_ADDRESS`, `EMAIL_FROM`, etc.).
+pub fn is_mail_sender_key(key: &str) -> bool {
+    let ku = key.to_uppercase();
+    is_mail_prefix_key(&ku)
+        && ([
+            "_EMAIL_ADDRESS",
+            "_FROM_ADDRESS",
+            "_SENDER_ADDRESS",
+            "_REPLY_TO_ADDRESS",
+            "_FROM",
+            "_SENDER",
+            "_REPLY_TO",
+            "_RECIPIENT",
+            "_USER",
+            "_USERNAME",
+        ]
+        .iter()
+        .any(|s| ku.ends_with(s))
+            || ku.contains("_FROM_")
+            || ku.contains("_REPLY_TO_"))
+}
+
+/// True for split mail-server host keys (`SMTP_HOST`, `SMTP_HOSTNAME`, `MAIL_SERVER`, `SMTP_ADDRESS`, ...),
+/// excluding sender/email-address keys (`SMTP_EMAIL_ADDRESS`, `MAIL_FROM_ADDRESS`, ...).
+pub fn is_mail_host_key(key: &str) -> bool {
+    let ku = key.to_uppercase();
+    is_mail_prefix_key(&ku)
+        && !is_mail_sender_key(&ku)
+        && MAIL_HOST_SUFFIXES.iter().any(|s| ku.ends_with(s))
+}
+
+/// Strips the trailing mail-host suffix (`_HOSTNAME`, `_HOST`, `_SERVER`, `_ADDRESS`, `_ADDR`)
+/// leaving the prefix with trailing underscore (e.g. `SMTP_HOSTNAME` -> `SMTP_`).
+pub fn mail_key_prefix(key: &str) -> Option<String> {
+    let ku = key.to_uppercase();
+    if !is_mail_host_key(&ku) {
+        return None;
+    }
+    for sfx in ["HOSTNAME", "ADDRESS", "SERVER", "HOST", "ADDR"] {
+        if let Some(p) = ku.strip_suffix(sfx) {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+/// True for split datastore/broker/mail host env keys, matched on whole prefix tokens.
+pub fn is_split_host_key(key: &str) -> bool {
+    let ku = key.to_uppercase();
+    if ku == "PGHOST" {
+        return true;
+    }
+    if is_mail_sender_key(&ku) {
+        return false;
+    }
+    SPLIT_PREFIXES
+        .iter()
+        .any(|p| ku.starts_with(&format!("{p}_")))
+        && SPLIT_SUFFIXES.iter().any(|s| ku.ends_with(s))
+}
 
 /// Checks one service's environment. `keep` lists (key, value) pairs the simulation
 /// itself set; a key is kept only while it still holds exactly that value.
@@ -329,10 +434,10 @@ pub fn check(env: &mut BTreeMap<String, String>, keep: &[(&str, &str)]) -> Verdi
             continue;
         }
         // split settings: DB_HOST, POSTGRES_SERVER, MONGO_ADDR, KAFKA_BROKERS=prod:9092, SMTP_HOST=smtp.gmail.com …
-        let is_split = (SPLIT_PREFIXES.iter().any(|p| ku.starts_with(p))
-            && SPLIT_SUFFIXES.iter().any(|s| ku.ends_with(s)))
-            || ku == "PGHOST";
-        if is_split {
+        if is_non_host_value(&lower) || is_email_address(&lower) {
+            continue;
+        }
+        if is_split_host_key(&ku) {
             let hosts: Vec<String> = lower.split(',').map(strip_port).collect();
             if let Some(h) = hosts.into_iter().find(|h| !is_local_host(h)) {
                 v.refused.push((k.clone(), h));
@@ -558,5 +663,26 @@ mod tests {
                 "s3.ap-south-1.amazonaws.com".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn skips_email_addresses_non_host_values_and_false_prefix_matches() {
+        let mut e = env(&[
+            ("SMTP_EMAIL_ADDRESS", "alerts@mailer.ritefood.in"),
+            ("MAIL_FROM_ADDRESS", "noreply@company.co.uk"),
+            ("EMAIL_FROM", "ops@example.invalid"),
+            ("ESCROW_ADDRESS", "prod.escrow.io"),
+            ("DB_HOST", "/var/run/postgresql"),
+            ("EMAIL_HOST", "false"),
+        ]);
+        assert!(check(&mut e, &[]).refused.is_empty(), "{:?}", e);
+
+        // Actual SMTP host:port and ES_ host are still refused when not rewritten.
+        let mut bad = env(&[
+            ("SMTP_ADDRESS", "smtp.gmail.com:587"),
+            ("SMTP_HOSTNAME", "smtp.sendgrid.net"),
+            ("ES_HOST", "es.prod.internal"),
+        ]);
+        assert_eq!(check(&mut bad, &[]).refused.len(), 3);
     }
 }

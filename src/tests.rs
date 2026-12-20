@@ -1170,3 +1170,39 @@ fn single_task_severity_depends_on_explicit_replicas_or_ha_profile() {
     assert!(exp_p.services[0].replicas_explicit);
     assert_eq!(sev(&exp_p).as_deref(), Some("high"));
 }
+
+#[test]
+fn mail_sender_address_is_sanitized_and_alt_smtp_hosts_are_rewired() {
+    let dir = fixture(
+        "mail-variants",
+        &[
+            ("Dockerfile", "FROM node:22\nEXPOSE 3000\n"),
+            ("package.json", r#"{"dependencies":{"express":"4"}}"#),
+            (
+                ".env",
+                "SMTP_EMAIL_ADDRESS=alerts@mailer.ritefood.in\nSMTP_ADDRESS=smtp.gmail.com:587\nSMTP_HOSTNAME=smtp.sendgrid.net\nMAILER_HOST=smtp.mailgun.org\n",
+            ),
+        ],
+    );
+    let p = load(&dir);
+    assert!(p.mail, "alt SMTP host keys enable local mailbox");
+    let aws = crate::aws::Aws::for_tests();
+    let mut env = crate::provision::service_env(&p, 0, &aws, &BTreeMap::new());
+    assert_eq!(env["SMTP_EMAIL_ADDRESS"], "alerts@prodview.test");
+    assert_eq!(
+        env["SMTP_ADDRESS"],
+        format!("127.0.0.1:{}", crate::runtime::SMTP_PORT)
+    );
+    assert_eq!(env["SMTP_HOSTNAME"], "127.0.0.1");
+    assert_eq!(env["MAILER_HOST"], "127.0.0.1");
+    assert_eq!(env["SMTP_PORT"], crate::runtime::SMTP_PORT.to_string());
+    assert_eq!(env["MAILER_PORT"], crate::runtime::SMTP_PORT.to_string());
+    let verdict = crate::safety::check(
+        &mut env,
+        &[
+            ("AWS_ACCESS_KEY_ID", aws.access_key.as_str()),
+            ("AWS_SECRET_ACCESS_KEY", aws.secret_key.as_str()),
+        ],
+    );
+    assert!(verdict.refused.is_empty(), "{:?}", verdict.refused);
+}

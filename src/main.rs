@@ -842,24 +842,10 @@ async fn bring_up(
     runtime::start_datastores(p, names, mail_port, hub).await?;
     mock::start(names, &hosts, hub).await?;
     runtime::write_bundle(&aws_dir, &names.project)?;
+    // Preflight safety check on every service env BEFORE starting builds (fails fast instead of
+    // wasting minutes building a Docker image only to refuse it afterwards).
+    let mut service_envs = Vec::with_capacity(p.services.len());
     for (i, s) in p.services.iter().enumerate() {
-        let image = if no_build && s.image.is_none() {
-            names.image(&s.name)
-        } else {
-            hub.phase(format!("building {}", s.name));
-            match runtime::build_service(s, names, hub).await {
-                Ok(img) => img,
-                Err(e) => {
-                    if s.dockerfile.is_some()
-                        && !s.generated_dockerfile
-                        && project::detect_source_lang(&s.path).is_some()
-                    {
-                        anyhow::bail!("{e:#}\nhint: the project's own Dockerfile failed to build; retry with --generated-dockerfile to build from detected manifests");
-                    }
-                    return Err(e);
-                }
-            }
-        };
         let mut env = provision::service_env(p, i, &aws, &ids);
         if !allow_egress {
             // every TLS client trusts the simulation's CAs (emulator, mailbox, mock API)
@@ -872,7 +858,6 @@ async fn bring_up(
                 env.insert(k.into(), "/prodview-aws/bundle.pem".into());
             }
         }
-        // safety guard: never let the simulation reach a real database or use live keys
         let verdict = safety::check(
             &mut env,
             &[
@@ -903,6 +888,27 @@ async fn bring_up(
                 .collect();
             anyhow::bail!("refusing to start {}: it would connect to real datastores/mail ({}). Blank or override these under [service.env] in prodview.toml, or pass --allow-external if you really mean it.", s.name, list.join(", "));
         }
+        service_envs.push(env);
+    }
+    for (i, s) in p.services.iter().enumerate() {
+        let image = if no_build && s.image.is_none() {
+            names.image(&s.name)
+        } else {
+            hub.phase(format!("building {}", s.name));
+            match runtime::build_service(s, names, hub).await {
+                Ok(img) => img,
+                Err(e) => {
+                    if s.dockerfile.is_some()
+                        && !s.generated_dockerfile
+                        && project::detect_source_lang(&s.path).is_some()
+                    {
+                        anyhow::bail!("{e:#}\nhint: the project's own Dockerfile failed to build; retry with --generated-dockerfile to build from detected manifests");
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let env = &mut service_envs[i];
         let baked = runtime::image_env(&image).await;
         if !baked.is_empty() {
             let mut b = baked.clone();
@@ -949,10 +955,7 @@ async fn bring_up(
             s.name,
             s.replicas.max(1)
         ));
-        runtime::run_service(
-            p, i, &image, &env, names, &aws_dir, aws_port, mail_port, hub,
-        )
-        .await?;
+        runtime::run_service(p, i, &image, env, names, &aws_dir, aws_port, mail_port, hub).await?;
     }
     Ok(())
 }
