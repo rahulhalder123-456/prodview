@@ -98,6 +98,21 @@ fn pearson(x: &[f64], y: &[f64]) -> f64 {
     }
 }
 
+pub fn active_chaos_msgs(events: &[Value], now: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in events {
+        let ts = e["ts"].as_i64().unwrap_or(0);
+        let until = e["until"].as_i64().unwrap_or(0);
+        if ts >= now - 2 * WINDOW_MS || until >= now {
+            let msg = e["msg"].as_str().unwrap_or("");
+            if !msg.is_empty() && !out.iter().any(|x| x == msg) {
+                out.push(msg.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn short(q: &str) -> String {
     let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
     if q.len() > 90 {
@@ -191,10 +206,8 @@ pub fn start(p: &crate::project::Project, hub: Hub) {
             }
             w.users = snap["scenarios"]["active_users"].as_f64().unwrap_or(0.0);
             w.cpu = cpu_sample(&containers, &limits).await;
-            for e in snap["chaos"].as_array().into_iter().flatten() {
-                if e["ts"].as_i64().unwrap_or(0) >= now - 2 * WINDOW_MS {
-                    w.chaos.push(e["msg"].as_str().unwrap_or("").to_string());
-                }
+            if let Some(evts) = snap["chaos"].as_array() {
+                w.chaos = active_chaos_msgs(evts, now);
             }
             // ---- slow trend: data growth (a gradual climb never trips the spike detector) ----
             let mut growth: Vec<String> = vec![];

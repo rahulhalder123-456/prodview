@@ -725,11 +725,31 @@ async fn up(
         std::process::exit(code);
     }
     println!("  Ctrl+C stops and removes the containers");
-    tokio::signal::ctrl_c().await?;
+    wait_shutdown().await?;
     println!("stopping…");
     let n = runtime::down(&names.project).await.unwrap_or(0);
     println!("removed {n} container(s)");
     result
+}
+
+#[cfg(windows)]
+async fn wait_shutdown() -> Result<()> {
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    let mut ctrl_close = tokio::signal::windows::ctrl_close()?;
+    let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown()?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => { r?; }
+        _ = ctrl_break.recv() => {}
+        _ = ctrl_close.recv() => {}
+        _ = ctrl_shutdown.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn wait_shutdown() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
 
 /// What prodview is about to do on this machine, printed before it does it.
@@ -811,6 +831,13 @@ async fn bring_up(
     allow_egress: bool,
 ) -> Result<()> {
     runtime::check_docker().await?;
+    if let Ok(stale) = runtime::down(&names.project).await {
+        if stale > 0 {
+            hub.phase(format!(
+                "removed {stale} stale container(s) from previous run"
+            ));
+        }
+    }
     hub.phase("starting the AWS Emulator");
     // hosts the services would call: env URLs + well-known SDK hosts → the local mock
     let raw_envs: Vec<std::collections::BTreeMap<String, String>> = p
@@ -827,6 +854,7 @@ async fn bring_up(
         })
         .collect();
     let hosts = mock::mock_hosts(&raw_envs);
+    hub.set_mock_hosts(hosts.clone());
     let aws_dir =
         runtime::start_emulator(p, names, aws_port, mail_port, allow_egress, &hosts, hub).await?;
     let aws = aws::Aws::from_emulator_dir(&aws_dir, aws_port, &p.region)?;

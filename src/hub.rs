@@ -44,10 +44,14 @@ pub struct Request {
     pub scenario: Option<String>,
 }
 
+pub const RECENT_WINDOW_MS: i64 = 60_000;
+
 #[derive(Default, Serialize, Clone)]
 pub struct SvcStats {
     pub total: u64,
     pub errors: u64,
+    pub recent_total: u64,
+    pub recent_errors: u64,
     pub p50: f64,
     pub p95: f64,
     pub rps: f64,
@@ -56,6 +60,8 @@ pub struct SvcStats {
     lat: VecDeque<f64>,
     #[serde(skip)]
     times: VecDeque<i64>,
+    #[serde(skip)]
+    recent: VecDeque<(i64, bool)>,
 }
 
 #[derive(Default)]
@@ -75,6 +81,7 @@ struct State {
     chaos: VecDeque<Value>,
     api: Value,
     mock: Value,
+    mock_hosts: Vec<String>,
     rca: Value,
     loadgen: Value,
 }
@@ -93,7 +100,8 @@ impl SvcStats {
     fn add(&mut self, r: &Request) {
         self.total += 1;
         self.bytes_total = self.bytes_total.saturating_add(r.bytes);
-        if r.status >= 500 || r.status == 0 {
+        let is_err = r.status >= 500 || r.status == 0;
+        if is_err {
             self.errors += 1;
         }
         self.lat.push_back(r.ms);
@@ -104,6 +112,16 @@ impl SvcStats {
         while self.times.front().is_some_and(|t| *t < r.ts - 10_000) {
             self.times.pop_front();
         }
+        self.recent.push_back((r.ts, is_err));
+        while self
+            .recent
+            .front()
+            .is_some_and(|(t, _)| *t < r.ts - RECENT_WINDOW_MS)
+        {
+            self.recent.pop_front();
+        }
+        self.recent_total = self.recent.len() as u64;
+        self.recent_errors = self.recent.iter().filter(|(_, e)| *e).count() as u64;
         let mut sorted: Vec<f64> = self.lat.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
         let pick = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
@@ -138,8 +156,50 @@ impl Hub {
         json!({
             "project": s.project, "nodes": s.nodes, "edges": s.edges,
             "requests": s.requests.iter().rev().take(200).collect::<Vec<_>>(),
-            "logs": s.logs, "stats": s.stats, "rstats": s.rstats, "phases": s.phases, "cost": s.cost, "review": s.review, "db": s.db, "scenarios": s.scenarios, "chaos": s.chaos, "api": s.api, "mock": s.mock, "rca": s.rca, "loadgen": s.loadgen,
+            "logs": s.logs, "stats": s.stats, "rstats": s.rstats, "phases": s.phases, "cost": s.cost, "review": s.review, "db": s.db, "scenarios": s.scenarios, "chaos": s.chaos, "api": s.api, "mock": s.mock, "mock_hosts": s.mock_hosts, "rca": s.rca, "loadgen": s.loadgen,
         })
+    }
+
+    /// Names of services still in a bring-up state (planned/creating/building/built/starting).
+    pub fn starting_services(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == "service"
+                    && matches!(
+                        n.status.as_str(),
+                        "planned" | "creating" | "building" | "built" | "starting"
+                    )
+            })
+            .map(|n| n.label.clone())
+            .collect()
+    }
+
+    /// Per-service (recent_total, recent_errors) counted over the last `RECENT_WINDOW_MS`.
+    pub fn recent_stats(&self, now: i64) -> BTreeMap<String, (u64, u64)> {
+        let cutoff = now - RECENT_WINDOW_MS;
+        self.state
+            .lock()
+            .unwrap()
+            .stats
+            .iter()
+            .map(|(k, st)| {
+                let mut total = 0u64;
+                let mut errors = 0u64;
+                for (ts, is_err) in &st.recent {
+                    if *ts >= cutoff {
+                        total += 1;
+                        if *is_err {
+                            errors += 1;
+                        }
+                    }
+                }
+                (k.clone(), (total, errors))
+            })
+            .collect()
     }
 
     pub fn set_project(&self, v: Value) {
@@ -283,6 +343,11 @@ impl Hub {
     pub fn set_mock(&self, v: Value) {
         self.state.lock().unwrap().mock = v.clone();
         self.emit(json!({"type": "mock", "mock": v}));
+    }
+
+    pub fn set_mock_hosts(&self, hosts: Vec<String>) {
+        self.state.lock().unwrap().mock_hosts = hosts.clone();
+        self.emit(json!({"type": "mock_hosts", "hosts": hosts}));
     }
 
     pub fn set_api(&self, v: Value) {

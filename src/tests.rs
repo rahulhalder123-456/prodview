@@ -1206,3 +1206,146 @@ fn mail_sender_address_is_sanitized_and_alt_smtp_hosts_are_rewired() {
     );
     assert!(verdict.refused.is_empty(), "{:?}", verdict.refused);
 }
+
+#[test]
+fn rolling_window_clears_recovered_chaos_errors_in_review() {
+    let dir = fixture("rec-win", &[("Dockerfile", "FROM alpine\nEXPOSE 3000\n")]);
+    let p = load(&dir);
+    let hub = crate::hub::Hub::new();
+    let now = crate::hub::now_ms();
+    // 50 failures from 90s ago (outside the 60s rolling window)
+    for i in 0..50 {
+        hub.request(crate::hub::Request {
+            ts: now - 90_000 + i * 100,
+            method: "GET".into(),
+            path: "/".into(),
+            service: p.services[0].name.clone(),
+            replica: 0,
+            status: 502,
+            ms: 3.0,
+            bytes: 0,
+            simulated: true,
+            scenario: None,
+        });
+    }
+    // 30 clean 200 OKs in the last 10s
+    for i in 0..30 {
+        hub.request(crate::hub::Request {
+            ts: now - 10_000 + i * 200,
+            method: "GET".into(),
+            path: "/".into(),
+            service: p.services[0].name.clone(),
+            replica: 0,
+            status: 200,
+            ms: 4.0,
+            bytes: 128,
+            simulated: true,
+            scenario: None,
+        });
+    }
+    let r = crate::review::review(&p, &hub);
+    let findings = r["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["area"] == "live" && f["severity"] == "high"),
+        "recovered service should not keep a high live error finding: {findings:?}"
+    );
+    let pass = findings
+        .iter()
+        .find(|f| f["area"] == "live" && f["severity"] == "pass")
+        .expect("should report live pass after recovery");
+    assert!(
+        pass["detail"].as_str().unwrap_or("").contains("50 earlier"),
+        "{pass}"
+    );
+}
+
+#[test]
+fn active_chaos_msgs_keeps_ongoing_drill_beyond_ten_seconds() {
+    let now = 1_000_000i64;
+    let events = vec![
+        serde_json::json!({"ts": now - 35_000, "until": now + 85_000, "msg": "killed svc; replacement starts in 120s"}),
+        serde_json::json!({"ts": now - 35_000, "until": now - 5_000, "msg": "expired drill"}),
+        serde_json::json!({"ts": now - 4_000, "msg": "recent instant event"}),
+    ];
+    let got = crate::rca::active_chaos_msgs(&events, now);
+    assert_eq!(
+        got,
+        vec![
+            "killed svc; replacement starts in 120s".to_string(),
+            "recent instant event".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn loadgen_refuses_to_start_while_services_are_building() {
+    let dir = fixture("lg-guard", &[("Dockerfile", "FROM alpine\nEXPOSE 3000\n")]);
+    let p = load(&dir);
+    let hub = crate::hub::Hub::new();
+    let (nodes, edges) = crate::plan::build(&p);
+    hub.set_graph(nodes, edges);
+    let svc_id = format!("svc:{}", p.services[0].name);
+    hub.update(&svc_id, "building", None, serde_json::Value::Null);
+    hub.set_mock_hosts(vec!["api.openai.com".into()]);
+    assert_eq!(
+        hub.snapshot()["mock_hosts"],
+        serde_json::json!(["api.openai.com"])
+    );
+
+    let app = crate::dashboard::App {
+        hub: hub.clone(),
+        loadgen: crate::traffic::LoadGen::default(),
+        runner: crate::scenario::Runner::default(),
+        scenarios: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+        alb_port: 7780,
+        mail_port: crate::runtime::MAIL_UI_PORT,
+        project: p,
+        faults: crate::chaos::Faults::default(),
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, crate::dashboard::router(app))
+            .await
+            .unwrap()
+    });
+    let client = reqwest::Client::new();
+    let res: serde_json::Value = client
+        .post(format!("http://{addr}/api/loadgen"))
+        .json(&serde_json::json!({"running": true, "mode": "paths", "rps": 5}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], false, "{res}");
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still starting"),
+        "{res}"
+    );
+    // Once the service transitions to running, the guard allows starting (then we stop it).
+    hub.update(&svc_id, "running", None, serde_json::Value::Null);
+    let res_ok: serde_json::Value = client
+        .post(format!("http://{addr}/api/loadgen"))
+        .json(&serde_json::json!({"running": true, "mode": "paths", "rps": 1, "paths": ["/"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_ok["ok"], true, "{res_ok}");
+    let _ = client
+        .post(format!("http://{addr}/api/loadgen"))
+        .json(&serde_json::json!({"running": false}))
+        .send()
+        .await;
+}

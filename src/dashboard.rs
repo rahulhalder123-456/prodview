@@ -112,6 +112,15 @@ async fn chaos(State(app): State<App>, Json(d): Json<crate::chaos::Drill>) -> Js
 }
 
 async fn loadgen(State(app): State<App>, Json(r): Json<LoadReq>) -> Json<Value> {
+    if r.running {
+        let busy = app.hub.starting_services();
+        if !busy.is_empty() {
+            return Json(json!({
+                "ok": false,
+                "error": format!("services are still starting: {} — wait until they turn green", busy.join(", "))
+            }));
+        }
+    }
     // only one generator at a time
     app.loadgen.stop(&app.hub);
     app.runner.stop(&app.hub);

@@ -364,9 +364,13 @@ function pulse(r) {
 
 // ---------- side panels ----------
 function renderStats() {
-  const rows = Object.entries(S.stats).map(([name, s]) => `<div class="card"><b>${esc(name)}</b><div class="row" style="margin-top:6px">
+  const rows = Object.entries(S.stats).map(([name, s]) => {
+    const rec = (s.recent_total > 0 && s.errors > s.recent_errors) ? ` · ${s.recent_errors} in 60s` : '';
+    const errCls = (s.recent_total > 0 ? s.recent_errors : s.errors) ? 's5' : '';
+    return `<div class="card"><b>${esc(name)}</b><div class="row" style="margin-top:6px">
     <div class="stat"><b>${s.rps.toFixed(1)}</b><span>req/s</span></div><div class="stat"><b>${s.p50.toFixed(0)}</b><span>p50 ms</span></div>
-    <div class="stat"><b>${s.p95.toFixed(0)}</b><span>p95 ms</span></div><div class="stat"><b class="${s.errors ? 's5' : ''}">${s.errors}</b><span>5xx / ${s.total}</span></div></div></div>`);
+    <div class="stat"><b>${s.p95.toFixed(0)}</b><span>p95 ms</span></div><div class="stat"><b class="${errCls}">${s.errors}</b><span>5xx / ${s.total}${rec}</span></div></div></div>`;
+  });
   $('svcstats').innerHTML = rows.join('') || `<p class="muted">No requests yet. Send traffic to <b>http://127.0.0.1:${S.alb_port}</b> or start the simulator.</p>`;
 }
 function reqRow(r) {
@@ -495,10 +499,13 @@ const DRILLS = [
   ['api_down', 'Outside API down', 'The chosen outside API fails every call. Does your app degrade gracefully or fall over?', false],
 ];
 function renderChaos() {
+  const prevSvc = $('csvc')?.value, prevApi = $('capi')?.value || '*', prevSec = $('csec')?.value || '30';
   const svcs = S.nodes.filter(n => n.kind === 'service').map(n => n.label);
-  const opts = svcs.map(n => `<option>${esc(n)}</option>`).join('');
+  const opts = svcs.map(n => `<option ${n === prevSvc ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  const apiList = [...new Set([...Object.keys(S.mock || {}), ...(S.mock_hosts || [])])].sort();
+  const apiOpts = apiList.map(a => `<option ${a === prevApi ? 'selected' : ''}>${esc(a)}</option>`).join('');
   const log = (S.chaos || []).slice().reverse().slice(0, 30).map(e => `<div><span class="muted">${new Date(e.ts).toLocaleTimeString([], { hour12: false })}</span> ${esc(e.msg)}</div>`).join('');
-  $('chaos').innerHTML = `<div class="card"><div class="row"><label>service <select id="csvc">${opts}</select></label><label>outside API <select id="capi"><option value="*">all</option>${Object.keys(S.mock || {}).map(a => `<option>${esc(a)}</option>`).join('')}</select></label><label>duration <input id="csec" type="number" min="1" max="900" value="30" style="width:60px">s</label></div>
+  $('chaos').innerHTML = `<div class="card"><div class="row"><label>service <select id="csvc">${opts}</select></label><label>outside API <select id="capi"><option value="*" ${prevApi === '*' ? 'selected' : ''}>all</option>${apiOpts}</select></label><label>duration <input id="csec" type="number" min="1" max="900" value="${esc(prevSec)}" style="width:60px">s</label></div>
     <div class="muted" style="margin-top:6px">Run a traffic shape first, then break something and watch Traffic, Database and Review.</div></div>
     <div class="card">${DRILLS.map(([a, t, d]) => `<div class="drill"><div><b>${t}</b><div class="d">${d}</div></div><button class="ghost" data-drill="${a}">Run</button></div>`).join('')}</div>
     <div class="card"><b>What happened</b><div style="margin-top:6px">${log || '<span class="muted">no drills yet</span>'}</div></div>`;
@@ -565,13 +572,16 @@ function renderLoadgen() {
   $('shape').style.display = mode === 'scenarios' ? '' : 'none';
   $('scenpick').style.display = mode === 'scenarios' ? '' : 'none';
   $('pathrow').style.display = mode === 'paths' ? '' : 'none';
-  $('shapeinfo').textContent = mode === 'scenarios' ? SHAPES[$('shape').value] : '';
+  const busySvcs = S.nodes.filter(n => n.kind === 'service' && ['planned', 'creating', 'building', 'built', 'starting'].includes(n.status));
+  const blocked = !lg.running && busySvcs.length > 0;
+  $('shapeinfo').textContent = blocked ? `waiting for ${busySvcs.map(n => n.label).join(', ')} to finish starting…` : (mode === 'scenarios' ? SHAPES[$('shape').value] : '');
   if (!$('scenpick').dataset.built && hasScen) {
     $('scenpick').innerHTML = 'journeys: ' + S.scenario_names.map(n => `<label style="margin-right:8px"><input type="checkbox" class="scen" value="${esc(n)}" checked> ${esc(n)}</label>`).join('');
     $('scenpick').dataset.built = 1;
   }
-  $('lgstate').textContent = lg.running ? (lg.mode === 'scenarios' ? `${sc.active_users ?? '…'}/${lg.users} users · ${lg.shape}` : `${lg.rps} req/s`) : 'stopped';
-  $('lgbtn').textContent = lg.running ? 'Stop' : 'Start';
+  $('lgstate').textContent = lg.running ? (lg.mode === 'scenarios' ? `${sc.active_users ?? '…'}/${lg.users} users · ${lg.shape}` : `${lg.rps} req/s`) : (blocked ? 'waiting' : 'stopped');
+  $('lgbtn').disabled = blocked;
+  $('lgbtn').textContent = lg.running ? 'Stop' : (blocked ? 'Waiting…' : 'Start');
   $('lgbtn').classList.toggle('stop', !!lg.running);
   if (lg.paths && !$('paths').value) $('paths').value = lg.paths.join(', ');
 }
@@ -613,7 +623,14 @@ function apply(m) {
     case 'chaos': (S.chaos ||= []).push(m.event); renderChaos(); break;
     case 'journeys': S.scenario_names = m.names; $('scenpick').dataset.built = ''; renderLoadgen(); break;
     case 'rca': S.rca = m.rca; renderReview(); break;
-    case 'mock': S.mock = m.mock; renderMock(); break;
+    case 'mock': {
+      const prevKeys = Object.keys(S.mock || {}).sort().join(',');
+      S.mock = m.mock;
+      renderMock();
+      if (Object.keys(S.mock || {}).sort().join(',') !== prevKeys) renderChaos();
+      break;
+    }
+    case 'mock_hosts': S.mock_hosts = m.hosts; renderChaos(); break;
     case 'api': S.api = m.api; renderReview();
       fetch('/api/state').then(r => r.json()).then(x => { S.scenario_names = x.scenario_names; $('scenpick').dataset.built = ''; renderLoadgen(); }); break;
     case 'loadgen': S.loadgen = m.loadgen; renderLoadgen(); break;
@@ -623,7 +640,7 @@ function apply(m) {
 let lastDraw = 0;
 setInterval(() => {
   const now = performance.now();
-  if (redraw) { redraw = false; draw(); showDetail(); renderResources(); lastDraw = now; }
+  if (redraw) { redraw = false; draw(); showDetail(); renderResources(); renderLoadgen(); lastDraw = now; }
   if (reqDirty) { reqDirty = false; renderReqs(); renderStats(); if (now - lastDraw > 3000) { draw(); lastDraw = now; } }
 }, 400);
 
@@ -640,12 +657,13 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   b.classList.add('on'); $(b.dataset.tab).classList.add('on');
 });
 $('logsel').onchange = renderLogs;
-$('lgbtn').onclick = () => {
+$('lgbtn').onclick = async () => {
   const running = !(S.loadgen && S.loadgen.running);
   const paths = $('paths').value.split(',').map(s => s.trim()).filter(Boolean);
   const scenarios = [...document.querySelectorAll('.scen:checked')].map(x => x.value);
-  fetch('/api/loadgen', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
-    running, mode: $('lgmode').value, rps: +$('rps').value, paths, users: +$('users').value, shape: $('shape').value, period: +$('period').value, scenarios }) });
+  const r = await (await fetch('/api/loadgen', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
+    running, mode: $('lgmode').value, rps: +$('rps').value, paths, users: +$('users').value, shape: $('shape').value, period: +$('period').value, scenarios }) })).json();
+  if (running && r && r.ok === false) alert(r.error);
 };
 $('lgmode').onchange = renderLoadgen; $('shape').onchange = renderLoadgen;
 </script>

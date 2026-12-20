@@ -251,18 +251,34 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
         0.0,
     ));
 
-    // --- live behaviour ---
+    // --- live behaviour (uses the rolling 60s window so recovered chaos drills clear) ---
+    let recent = hub.recent_stats(crate::hub::now_ms());
     if let Some(m) = stats.as_object() {
         for (name, st) in m {
-            let total = st["total"].as_f64().unwrap_or(0.0);
-            let errors = st["errors"].as_f64().unwrap_or(0.0);
+            let cum_total = st["total"].as_f64().unwrap_or(0.0);
+            let cum_errors = st["errors"].as_f64().unwrap_or(0.0);
+            let (rec_total, rec_errors) = recent
+                .get(name)
+                .map(|(t, e)| (*t as f64, *e as f64))
+                .unwrap_or((0.0, 0.0));
+            let (total, errors, window_note) = if rec_total >= 10.0 {
+                let earlier = (cum_errors - rec_errors).max(0.0);
+                let note = if earlier > 0.0 {
+                    format!(" ({earlier:.0} earlier in session)")
+                } else {
+                    String::new()
+                };
+                (rec_total, rec_errors, format!(" in the last 60s{note}"))
+            } else {
+                (cum_total, cum_errors, String::new())
+            };
             let p95 = st["p95"].as_f64().unwrap_or(0.0);
             if total >= 20.0 && errors / total > 0.01 {
                 out.push(f(
                     "high",
                     "live",
                     format!("{name}: {:.1}% of requests fail", 100.0 * errors / total),
-                    format!("{errors:.0} 5xx/unreachable out of {total:.0}."),
+                    format!("{errors:.0} 5xx/unreachable out of {total:.0}{window_note}."),
                     "Check the Logs tab for the failing route.".into(),
                     0.0,
                 ));
@@ -278,6 +294,11 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
                 ));
             }
             if total >= 20.0 && errors == 0.0 && p95 <= 500.0 {
+                let detail = if cum_errors > 0.0 {
+                    format!("Recovered ({cum_errors:.0} earlier error(s) in session).")
+                } else {
+                    String::new()
+                };
                 out.push(f(
                     "pass",
                     "live",
@@ -285,7 +306,7 @@ pub fn review(p: &Project, hub: &Hub) -> Value {
                         "{name}: healthy under {:.1} req/s (p95 {p95:.0} ms, 0 errors)",
                         st["rps"].as_f64().unwrap_or(0.0)
                     ),
-                    String::new(),
+                    detail,
                     String::new(),
                     0.0,
                 ));

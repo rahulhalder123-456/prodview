@@ -64,6 +64,12 @@ fn record(hub: &Hub, msg: String) {
     hub.chaos_event(json!({"ts": now_ms(), "msg": msg}));
 }
 
+fn record_for(hub: &Hub, msg: String, secs: u64) {
+    let now = now_ms();
+    hub.phase(format!("chaos: {msg}"));
+    hub.chaos_event(json!({"ts": now, "until": now + secs as i64 * 1000, "msg": msg}));
+}
+
 pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, String> {
     let names = Names {
         project: slug(&p.name),
@@ -106,7 +112,11 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
             let s_name = svc.clone();
             tokio::spawn(async move {
                 docker(&["kill", &c]).await;
-                record(&hub, format!("killed {c}; replacement starts in {secs}s"));
+                record_for(
+                    &hub,
+                    format!("killed {c}; replacement starts in {secs}s"),
+                    secs,
+                );
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 docker(&["start", &c]).await;
                 crate::runtime::tail_logs(&hub, c.clone(), s_name);
@@ -136,9 +146,10 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
                         json!({"chaos": "zone outage"}),
                     );
                 }
-                record(
+                record_for(
                     &hub,
                     format!("zone {az} is down ({} task(s) frozen)", zone_b.len()),
+                    secs,
                 );
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 for c in &zone_b {
@@ -166,13 +177,14 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
             let slow = d.action == "db_slow";
             let (action, burst_ms) = (d.action.clone(), d.ms.unwrap_or(400));
             tokio::spawn(async move {
-                record(
+                record_for(
                     &hub,
                     if slow {
                         format!("database {name} stalls in bursts for {secs}s")
                     } else {
                         format!("database {name} stopped answering for {secs}s")
                     },
+                    secs,
                 );
                 hub.update(
                     &node_id,
@@ -219,7 +231,7 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
                     None,
                     json!({"chaos": "down"}),
                 );
-                record(&hub, format!("cache {name} down for {secs}s"));
+                record_for(&hub, format!("cache {name} down for {secs}s"), secs);
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 docker(&["unpause", &c]).await;
                 hub.update(
@@ -251,13 +263,14 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
                 .insert(svc.clone(), (ms, pct, until));
             let s2 = svc.clone();
             tokio::spawn(async move {
-                record(
+                record_for(
                     &hub,
                     if ms > 0 {
                         format!("load balancer adds {ms} ms to {s2} for {secs}s")
                     } else {
                         format!("load balancer fails {pct}% of {s2} requests for {secs}s")
                     },
+                    secs,
                 );
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 record(&hub, format!("{s2}: injected fault cleared"));
@@ -331,7 +344,7 @@ pub fn run(p: &Project, hub: Hub, faults: Faults, d: Drill) -> Result<String, St
             };
             let m2 = msg.clone();
             tokio::spawn(async move {
-                record(&hub, m2);
+                record_for(&hub, m2, secs);
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 record(&hub, format!("{label} back to normal"));
             });
