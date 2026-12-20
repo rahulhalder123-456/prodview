@@ -37,6 +37,13 @@
   .node .sub { fill: var(--dim); font-size: 10.5px; }
   .node .kind { fill: var(--dim); font-size: 9.5px; letter-spacing: .06em; }
   .node.sel rect { stroke: var(--info); stroke-width: 2.4; }
+  .node.building rect { stroke: var(--info); stroke-dasharray: 4 4; animation: px-dash 1s linear infinite; }
+  .px-load rect { fill: var(--info); shape-rendering: crispEdges; animation: px-blink .8s steps(1, end) infinite; }
+  .px-load rect:nth-child(2) { animation-delay: .2s; }
+  .px-load rect:nth-child(3) { animation-delay: .4s; }
+  .px-load rect:nth-child(4) { animation-delay: .6s; }
+  @keyframes px-dash { to { stroke-dashoffset: -16; } }
+  @keyframes px-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: .2; } }
   .node { cursor: pointer; }
   .edge { fill: none; stroke: #3d4757; stroke-width: 1.4; }
   .edge.traffic { stroke: #56709a; stroke-width: 1.6; }
@@ -205,13 +212,16 @@ function nodeSvg(key, n, x, y, opts = {}) {
   const label = opts.label || n.label;
   const sub = opts.sub ?? subtitle(n);
   const kind = opts.kind || '';
-  return `<g class="node ${opts.app ? 'app' : ''} ${selected === n.id ? 'sel' : ''}" data-id="${esc(n.id)}" transform="translate(${x},${y})">
+  const busy = ['building', 'creating', 'starting'].includes(n.status);
+  const px = busy ? `<g class="px-load" transform="translate(${W - 28},${NODE_H - 9})"><rect x="0" y="0" width="4" height="4"/><rect x="6" y="0" width="4" height="4"/><rect x="12" y="0" width="4" height="4"/><rect x="18" y="0" width="4" height="4"/></g>` : '';
+  return `<g class="node ${opts.app ? 'app' : ''} ${busy ? 'building' : ''} ${selected === n.id ? 'sel' : ''}" data-id="${esc(n.id)}" transform="translate(${x},${y})">
     <title>${esc(n.label)} · ${esc(n.status)}${n.aws_id ? '\n' + esc(n.aws_id) : ''}</title>
     <rect width="${W}" height="${NODE_H}"/>
     <circle cx="13" cy="15" r="4.5" fill="${statusColor(n.status)}"/>
     <text x="25" y="19">${esc(trunc(label, Math.floor((W - 30) / 7.2)))}</text>
     ${kind ? `<text class="kind" x="${W - 8}" y="15" text-anchor="end">${esc(kind)}</text>` : ''}
     <text class="sub" x="25" y="35">${esc(trunc(sub, Math.floor((W - 30) / 6.1)))}</text>
+    ${px}
   </g>`;
 }
 
