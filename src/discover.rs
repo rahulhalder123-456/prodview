@@ -247,7 +247,7 @@ pub fn start(p: &Project, hub: Hub, alb_port: u16, mail_port: u16, scenarios: Sh
                         continue;
                     }
                     let port = plan::db_port_for(&d.engine, i).to_string();
-                    let js = crate::mongoschema::script(&models, p.fakedata.rows.min(5000) as u32);
+                    let js = crate::mongoschema::script(&models, p.fakedata.rows.min(5000));
                     let out = crate::runtime::mongo_eval(&names.db(&d.name), &d.name, &port, &js)
                         .await
                         .unwrap_or_default();
